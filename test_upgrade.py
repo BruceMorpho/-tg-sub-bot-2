@@ -257,3 +257,45 @@ def test_app_registers_expected_callbacks():
     patterns = [h.pattern for h in app.handlers[0] if getattr(h, "pattern", None)]
     for tag in ("d:home", "n:0", "u:1", "x:1:abc", "s:1:M1:abc", "p:0", "r:1", "k:1"):
         assert any(p.match(tag) for p in patterns), tag
+
+
+def test_plan_menu_has_only_requested_buttons():
+    buttons = [b for row in bot.plan_buttons(123, "abc").inline_keyboard for b in row]
+    assert [b.text for b in buttons] == [
+        "1 Month", "3 Months", "6 Months", "Lifetime", "Remove now"
+    ]
+    assert buttons[-1].callback_data == "k:123:abc"
+
+
+@pytest.mark.usefixtures("clean")
+def test_remove_now_one_tap_is_idempotent():
+    bot.apply_plan(201, "Member", "M1", bot.new_action())
+    tg = SimpleNamespace(ban_chat_member=AsyncMock(), unban_chat_member=AsyncMock())
+    message = SimpleNamespace(chat_id=42, message_id=12, edit_text=AsyncMock())
+    q = SimpleNamespace(data="k:201:abc", answer=AsyncMock(), message=message)
+    update = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=42),
+                             effective_chat=SimpleNamespace(type="private"))
+    ctx = SimpleNamespace(bot=tg)
+    asyncio.run(bot.on_button(update, ctx))
+    tg.ban_chat_member.assert_awaited_once_with(bot.CHANNEL_ID, 201)
+    assert bot.get_row(201) is None
+    assert "Removed member" in message.edit_text.call_args.args[0]
+    assert message.edit_text.call_args.kwargs["reply_markup"] is None
+    bot.apply_plan(201, "Member", "M1", bot.new_action())
+    asyncio.run(bot.on_button(update, ctx))
+    tg.ban_chat_member.assert_awaited_once()
+    assert bot.get_row(201) is not None
+
+
+@pytest.mark.usefixtures("clean")
+def test_approval_uses_stored_member_name_without_telegram_lookup():
+    token, _, _ = bot.record_pending(202, "New Member (@new_member)")
+    message = SimpleNamespace(chat_id=42, message_id=13, edit_text=AsyncMock())
+    q = SimpleNamespace(data=f"s:202:M1:{token}", answer=AsyncMock(), message=message)
+    update = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=42),
+                             effective_chat=SimpleNamespace(type="private"))
+    tg = SimpleNamespace(get_chat_member=AsyncMock())
+    asyncio.run(bot.on_button(update, SimpleNamespace(bot=tg)))
+    tg.get_chat_member.assert_not_awaited()
+    assert bot.get_row(202)[0] == "New Member (@new_member)"
+    assert "Saved:" in message.edit_text.call_args.args[0]
