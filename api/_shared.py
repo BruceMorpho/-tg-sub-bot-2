@@ -1,4 +1,6 @@
+import csv
 import html
+import io
 import logging
 import os
 import re
@@ -31,6 +33,14 @@ RENEW_TEXT = os.environ.get(
     "Hi {name}, unga channel subscription {when} expire aagudhu ({date}). "
     "Continue panna renew pannunga, payment panni reply pannunga.",
 )
+
+# Receipt message template. Placeholders: {name} {plan} {date}
+RECEIPT_TEXT = os.environ.get(
+    "RECEIPT_TEXT",
+    "Hi {name}, unga subscription activate aayiduchu. Plan: {plan}. Expiry: {date}. Thank you!",
+)
+
+PAGE_SIZE = 30
 
 
 # ---------------------------------------------------------------- database
@@ -115,11 +125,57 @@ def expired_users():
 
 
 def all_users():
+    """Every subscriber, soonest expiry first, lifetime last."""
     with db() as c:
         return c.execute(
             """SELECT user_id, name, expires_at FROM subscriptions
-               ORDER BY expires_at NULLS LAST LIMIT 50"""
+               ORDER BY expires_at NULLS LAST, user_id"""
         ).fetchall()
+
+
+def users_page(page: int):
+    """One page of subscribers plus the total count."""
+    with db() as c:
+        total = c.execute("SELECT count(*) FROM subscriptions").fetchone()[0]
+        rows = c.execute(
+            """SELECT user_id, name, expires_at FROM subscriptions
+               ORDER BY expires_at NULLS LAST, user_id
+               LIMIT %s OFFSET %s""",
+            (PAGE_SIZE, page * PAGE_SIZE),
+        ).fetchall()
+    return rows, total
+
+
+def find_users(term: str):
+    """Search by name/username (case-insensitive) or exact user id."""
+    with db() as c:
+        if term.isdigit():
+            return c.execute(
+                """SELECT user_id, name, expires_at FROM subscriptions
+                   WHERE user_id = %s OR name ILIKE %s
+                   ORDER BY expires_at NULLS LAST LIMIT 20""",
+                (int(term), f"%{term}%"),
+            ).fetchall()
+        return c.execute(
+            """SELECT user_id, name, expires_at FROM subscriptions
+               WHERE name ILIKE %s
+               ORDER BY expires_at NULLS LAST LIMIT 20""",
+            (f"%{term}%",),
+        ).fetchall()
+
+
+def stats():
+    with db() as c:
+        return c.execute(
+            """SELECT
+                 count(*),
+                 count(*) FILTER (WHERE expires_at IS NULL),
+                 count(*) FILTER (WHERE expires_at IS NOT NULL AND expires_at >= now()),
+                 count(*) FILTER (WHERE expires_at >= now()
+                                  AND expires_at < now() + interval '7 days'),
+                 count(*) FILTER (WHERE expires_at < now())
+               FROM subscriptions"""
+        ).fetchone()
 
 
 def expiring_soon(days: int = 3):
@@ -164,6 +220,23 @@ def renewal_text(name, exp) -> str:
         return RENEW_TEXT.format(name=plain_name(name), when=when, date=date)
     except Exception:  # bad RENEW_TEXT env (e.g. stray braces) must never break alerts
         return f"Hi {plain_name(name)}, your subscription expires {date}. Please renew."
+
+
+def receipt_text(name, exp) -> str:
+    plan = "Lifetime" if exp is None else "Timed"
+    date = "Never (Lifetime)" if exp is None else exp.astimezone(TZ).strftime("%d %b %Y")
+    try:
+        return RECEIPT_TEXT.format(name=plain_name(name), plan=plan, date=date)
+    except Exception:
+        return f"Hi {plain_name(name)}, your subscription is active. Expiry: {date}. Thank you!"
+
+
+def chat_button(label: str, uid: int, name, text: str) -> InlineKeyboardButton:
+    """Button that opens the user's chat with `text` pre-typed (sent from the owner's own account)."""
+    uname = username_of(name)
+    if uname:
+        return InlineKeyboardButton(label, url=f"https://t.me/{uname}?text={quote(text, safe='')}")
+    return InlineKeyboardButton(label + " (open chat)", url=f"tg://user?id={uid}")
 
 
 async def remove_from_channel(bot, user_id: int):
@@ -257,6 +330,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     await q.answer()
     parts = q.data.split(":")
+
+    # Pagination for /list: "p:<page>"
+    if parts[0] == "p":
+        await send_list_page(q.message, int(parts[1]), edit=True)
+        return
+
     uid = int(parts[1])
 
     try:
@@ -268,13 +347,22 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if parts[0] == "s":
         if parts[2] == "L":
             set_lifetime(uid, name)
+            exp = None
             result = "Lifetime"
         elif parts[2].startswith("M"):
             months = int(parts[2][1:])
-            result = f"{months} months, expires {fmt(set_months(uid, name, months))}"
+            exp = set_months(uid, name, months)
+            result = f"{months} months, expires {fmt(exp)}"
         else:  # old day-based buttons from earlier messages
-            result = f"{parts[2]} days, expires {fmt(set_days(uid, name, int(parts[2])))}"
-        await q.edit_message_text(f"Saved: {name} (ID {uid})\nPlan: {result}")
+            exp = set_days(uid, name, int(parts[2]))
+            result = f"{parts[2]} days, expires {fmt(exp)}"
+        # Receipt button: opens the user's chat with the receipt pre-typed,
+        # so the owner sends it from their own Telegram account.
+        receipt = chat_button("Send receipt to user", uid, name, receipt_text(name, exp))
+        await q.edit_message_text(
+            f"Saved: {name} (ID {uid})\nPlan: {result}",
+            reply_markup=InlineKeyboardMarkup([[receipt]]),
+        )
     elif parts[0] == "r":
         row = get_row(uid)
         if not row or row[1] is None:
@@ -296,12 +384,15 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text(f"Couldn't remove {name} (ID {uid}): {e}")
 
 
-# -------------------------------------------- 3) optional owner commands
+# -------------------------------------------- 3) owner commands
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if is_admin(update):
         await update.message.reply_text(
             "Owner commands:\n"
-            "/list - subscribers and expiry\n"
+            "/stats - totals and who expires this week\n"
+            "/find <name|id> - search a subscriber\n"
+            "/list - subscribers, page by page\n"
+            "/export - full list as a CSV file (backup)\n"
             "/expiring [days] - who expires soon (default 3)\n"
             "/add <user_id> <3m|6m|life> - add manually\n"
             "/revoke <user_id> - remove now\n\n"
@@ -311,15 +402,78 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("This bot manages channel subscriptions.")
 
 
+async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    total, life, timed, week, expired = stats()
+    await update.message.reply_text(
+        "Subscription stats\n\n"
+        f"Total: {total}\n"
+        f"Lifetime: {life}\n"
+        f"Active (timed): {timed}\n"
+        f"Expiring in 7 days: {week}\n"
+        f"Expired, waiting for removal: {expired}"
+    )
+
+
+async def find_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    term = " ".join(ctx.args).strip().lstrip("@")
+    if not term:
+        await update.message.reply_text("Usage: /find <name, username or id>")
+        return
+    rows = find_users(term)
+    if not rows:
+        await update.message.reply_text(f"No match for '{term}'.")
+        return
+    lines = [f"{n or uid}\nID: {uid}\nExpires: {fmt(exp)}" for uid, n, exp in rows]
+    await update.message.reply_text("\n\n".join(lines))
+
+
+async def send_list_page(message, page: int, edit: bool = False):
+    rows, total = users_page(page)
+    pages = max(1, -(-total // PAGE_SIZE))
+    page = min(max(page, 0), pages - 1)
+    if not rows:
+        text = "No subscribers yet."
+        markup = None
+    else:
+        text = f"Subscribers {page * PAGE_SIZE + 1}-{page * PAGE_SIZE + len(rows)} of {total}\n\n"
+        text += "\n".join(f"{n or uid} ({uid}) - {fmt(exp)}" for uid, n, exp in rows)
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("Prev", callback_data=f"p:{page - 1}"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton("Next", callback_data=f"p:{page + 1}"))
+        markup = InlineKeyboardMarkup([nav]) if nav else None
+    if edit:
+        await message.edit_text(text, reply_markup=markup)
+    else:
+        await message.reply_text(text, reply_markup=markup)
+
+
 async def list_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
-    rows = all_users()
-    if not rows:
-        await update.message.reply_text("No subscribers yet.")
+    await send_list_page(update.message, 0)
+
+
+async def export_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
         return
-    lines = [f"{n or uid} ({uid}) - {fmt(exp)}" for uid, n, exp in rows]
-    await update.message.reply_text("\n".join(lines))
+    rows = all_users()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["user_id", "name", "expires_at_utc", "plan"])
+    for uid, name, exp in rows:
+        w.writerow([uid, name or "", "" if exp is None else exp.isoformat(), "lifetime" if exp is None else "timed"])
+    data = io.BytesIO(buf.getvalue().encode("utf-8"))
+    data.name = f"subscribers_{datetime.now(TZ).strftime('%Y%m%d')}.csv"
+    life = sum(1 for _, _, e in rows if e is None)
+    await update.message.reply_document(
+        data, caption=f"Total: {len(rows)} | Lifetime: {life} | Timed: {len(rows) - life}"
+    )
 
 
 async def expiring_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -373,9 +527,12 @@ async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skr]:"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrp]:"))
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("find", find_cmd))
     app.add_handler(CommandHandler("list", list_cmd))
+    app.add_handler(CommandHandler("export", export_cmd))
     app.add_handler(CommandHandler("expiring", expiring_cmd))
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("revoke", revoke_cmd))
