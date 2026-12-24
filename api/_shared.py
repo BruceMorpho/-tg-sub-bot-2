@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import html
 import io
@@ -12,13 +13,15 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import psycopg
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User, BotCommand, BotCommandScopeChat, BotCommandScopeDefault
+from telegram.error import BadRequest, Forbidden
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
     ContextTypes,
+    ExtBot,
 )
 
 # httpx logs full request URLs, which contain the bot token. Keep it out of logs.
@@ -79,6 +82,9 @@ def db():
                 c.execute("""CREATE TABLE IF NOT EXISTS subscription_actions (
                     action_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+                for col, typ in (("receipt_plan","TEXT"), ("receipt_start","TIMESTAMPTZ"),
+                                 ("receipt_expiry","TIMESTAMPTZ"), ("receipt_sent_at","TIMESTAMPTZ")):
+                    c.execute(f"ALTER TABLE subscription_actions ADD COLUMN IF NOT EXISTS {col} {typ}")
                 c.execute(
                     """CREATE TABLE IF NOT EXISTS removal_requests (
                     action_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL,
@@ -141,7 +147,7 @@ def apply_plan(user_id, name, plan, action_id):
                 return False, None, "This join approval is no longer current"
         claimed = c.execute(
             """INSERT INTO subscription_actions(action_id, user_id)
-            VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING action_id""",
+            VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING created_at""",
             (action_id, user_id),
         ).fetchone()
         current = c.execute(
@@ -150,6 +156,8 @@ def apply_plan(user_id, name, plan, action_id):
         if not claimed:
             return False, current[1] if current else None, "Already handled"
         if current and current[1] is None and kind != "L":
+            c.execute("UPDATE subscription_actions SET receipt_plan=%s,receipt_start=%s WHERE action_id=%s",
+                      ("Lifetime (unchanged)", claimed[0], action_id))
             # A timed renewal must never demote a lifetime member by accident.
             c.execute("DELETE FROM pending_subscriptions WHERE user_id=%s", (user_id,))
             return True, None, "Lifetime (unchanged)"
@@ -172,6 +180,10 @@ def apply_plan(user_id, name, plan, action_id):
                 plan_label=EXCLUDED.plan_label RETURNING expires_at""",
                 (user_id, name, amount, label, amount),
             ).fetchone()[0]
+        start = (max(current[1], claimed[0])
+                 if kind != "L" and current and current[1] is not None else claimed[0])
+        c.execute("""UPDATE subscription_actions SET receipt_plan=%s,receipt_start=%s,receipt_expiry=%s
+                     WHERE action_id=%s""", (label,start,exp,action_id))
         c.execute("DELETE FROM pending_subscriptions WHERE user_id=%s", (user_id,))
         return True, exp, label
 
@@ -503,14 +515,16 @@ def plain_name(name):
     return re.sub(r"\s*\(@\w+\)\s*$", "", name or "").strip() or "there"
 
 
-def renewal_text(name, exp) -> str:
-    left = (exp.astimezone(TZ).date() - datetime.now(TZ).date()).days
-    when = "innaiku" if left <= 0 else ("naalaiku" if left == 1 else f"{left} naal-la")
-    date = exp.astimezone(TZ).strftime("%d %b %Y")
-    try:
-        return RENEW_TEXT.format(name=plain_name(name), when=when, date=date)
-    except Exception:  # bad RENEW_TEXT env (e.g. stray braces) must never break alerts
-        return f"Hi {plain_name(name)}, your subscription expires {date}. Please renew."
+def renewal_text(name, exp, channel):
+    expired = exp < datetime.now(timezone.utc)
+    status = "has expired" if expired else "is due to expire"
+    return (
+        f"Hello {plain_name(name)},\n\n"
+        f"Your subscription to {channel} {status}.\n"
+        f"Expiry: {fmt(exp)} ({TZ.key})\n\n"
+        "Please renew your subscription to continue accessing the channel. "
+        "Contact the channel admin to renew. Thank you!"
+    )
 
 
 def receipt_text(name, exp) -> str:
@@ -522,6 +536,65 @@ def receipt_text(name, exp) -> str:
         return RECEIPT_TEXT.format(name=plain_name(name), plan=plan, date=date)
     except Exception:
         return f"Hi {plain_name(name)}, your subscription is active. Expiry: {date}. Thank you!"
+
+
+def detailed_receipt(channel, plan, assigned, start, expiry):
+    return (f"🧾 Subscription Receipt\n\nChannel: {channel}\nPlan: {plan}\n"
+            f"Activated: {fmt(assigned)} ({TZ.key})\nStart: {fmt(start)}\n"
+            f"Expiry: {fmt(expiry)}\n\nThank you!")
+
+
+_channel_title = None
+
+
+async def channel_title(bot):
+    global _channel_title
+    now = time.monotonic()
+    if _channel_title and now - _channel_title[0] < 300:
+        return _channel_title[1]
+    chat = await bot.get_chat(CHANNEL_ID)
+    if not chat.title:
+        raise RuntimeError("Channel title unavailable")
+    _channel_title = (now, chat.title)
+    return chat.title
+
+
+def receipt_buttons(uid, name, text):
+    rows = []
+    if len(text) <= 256:
+        rows.append([InlineKeyboardButton("Copy receipt", api_kwargs={"copy_text":{"text":text}})])
+    rows.append([chat_button("Open user chat", uid, name, text)])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_receipt(bot, uid, token):
+    """Send only the exact saved plan receipt after an admin taps the button."""
+    title = await channel_title(bot)
+    with db() as c, c.transaction():
+        lock_user(c, uid)
+        row = c.execute("""SELECT created_at,receipt_plan,receipt_start,receipt_expiry,receipt_sent_at
+                           FROM subscription_actions WHERE action_id=%s AND user_id=%s""",
+                        (token, uid)).fetchone()
+        if not row or not row[1]:
+            return "unavailable", None, None
+        assigned, plan, start, expiry, already = row
+        current = c.execute("SELECT name,expires_at FROM subscriptions WHERE user_id=%s",(uid,)).fetchone()
+        if not current or current[1] != expiry:
+            return "changed", None, None
+        name = current[0] or str(uid)
+        message = detailed_receipt(title, plan, assigned, start, expiry)
+        if already:
+            return "already", message, name
+        try:
+            await bot.send_message(uid, message)
+        except Forbidden:
+            return "manual", message, name
+        except BadRequest as e:
+            if "chat not found" in str(e).lower() or "user is deactivated" in str(e).lower():
+                return "manual", message, name
+            raise
+        c.execute("UPDATE subscription_actions SET receipt_sent_at=now() WHERE action_id=%s",(token,))
+        return "sent", message, name
 
 
 def chat_button(label: str, uid: int, name, text: str) -> InlineKeyboardButton:
@@ -555,14 +628,15 @@ async def notify_admins(bot, text: str, markup=None, parse_mode=None):
 
 async def send_expiry_alerts(bot, rows):
     """One separate message per expiring user, with renewal text + buttons."""
+    title = await channel_title(bot) if rows else ""
     for uid, name, exp in rows:
-        text = renewal_text(name, exp)
+        text = renewal_text(name, exp, title)
         msg = (
             f"<b>Expiring</b>\n{html.escape(name or str(uid))}\n"
             f"ID: <code>{uid}</code>\nExpires: {fmt(exp)}\n\n"
             f"<b>Renewal message:</b>\n<code>{html.escape(text)}</code>"
         )
-        via_bot = InlineKeyboardButton("Send via bot", callback_data=f"r:{uid}")
+        via_bot = InlineKeyboardButton("Send renewal reminder", callback_data=f"r:{uid}")
         uname = username_of(name)
         if uname:
             open_btn = InlineKeyboardButton(
@@ -661,8 +735,13 @@ async def render(message, text, markup=None, edit=False):
         try:
             await message.edit_text(text, reply_markup=markup)
         except BadRequest as e:
-            if "message is not modified" not in str(e).lower():
-                raise
+            reason = str(e).lower()
+            if "message is not modified" in reason:
+                return
+            if "message can't be edited" in reason or "message to edit not found" in reason:
+                await message.reply_text(text,reply_markup=markup)
+                return
+            raise
     else:
         await message.reply_text(text, reply_markup=markup)
 
@@ -670,7 +749,16 @@ async def render(message, text, markup=None, edit=False):
 async def report_failure(kind, error):
     # Don't expose tokens, connection strings, SQL details, or user messages.
     now = time.monotonic()
-    print(f"{kind} failed: {type(error).__name__}")
+    code = ""
+    if isinstance(error, BadRequest):
+        reason = str(error).lower()
+        for marker in ("query is too old", "query id is invalid", "button_user_invalid",
+                       "button_url_invalid", "message can't be edited", "message to edit not found",
+                       "chat not found", "message is not modified"):
+            if marker in reason:
+                code = f" ({marker})"
+                break
+    print(f"{kind} failed: {type(error).__name__}{code}")
     if now - _last_alert.get(kind, -1e9) < 300:
         return
     _last_alert[kind] = now
@@ -785,12 +873,23 @@ async def direct_remove(message, bot, uid, token, edit=False):
     await render(message, text, None, edit)
 
 
+async def answer_callback(q, *args, **kwargs):
+    try:
+        await q.answer(*args, **kwargs)
+    except BadRequest as e:
+        reason = str(e).lower()
+        if any(x in reason for x in ("query is too old", "query id is invalid", "query_id_invalid")):
+            print("callback acknowledgement expired; continuing safely")
+            return
+        raise
+
+
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(update):
-        await q.answer("Not allowed", show_alert=True)
+        await answer_callback(q, "Not allowed", show_alert=True)
         return
-    await q.answer()
+    await answer_callback(q)
     parts = q.data.split(":")
     action = parts[0]
     if action == "d":
@@ -888,6 +987,21 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await pending_page_ui(q.message, int(parts[1]), edit=True)
         return
     uid = int(parts[1])
+    if action == "t":
+        result, receipt, name = await send_receipt(ctx.bot, uid, ":".join(parts[2:]))
+        if result == "sent":
+            await q.message.reply_text("✅ Receipt sent to the subscriber.")
+        elif result == "already":
+            await q.message.reply_text("✅ Receipt was already sent.")
+        elif result == "manual":
+            text = "Telegram doesn't allow this bot to DM this user yet. Ask them to start the bot, or send the receipt from your account.\n\n" + receipt
+            try:
+                await q.message.reply_text(text, reply_markup=receipt_buttons(uid,name,receipt))
+            except BadRequest:
+                await q.message.reply_text(text)
+        else:
+            await q.message.reply_text("This receipt is no longer available. Open the current subscription first.")
+        return
     if action == "u":
         await show_subscriber(q.message, uid, True)
         return
@@ -924,28 +1038,20 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         applied, exp, label = apply_plan(uid, name, parts[2], token)
         if not applied:
-            await render(
-                q.message,
-                f"ℹ️ {label}. No duplicate renewal was applied.",
-                InlineKeyboardMarkup([[back()]]),
-                True,
-            )
+            rows = [[back()]]
+            receipt_data = f"t:{uid}:{token}"
+            if label == "Already handled" and len(receipt_data.encode()) <= 64:
+                rows.insert(0,[InlineKeyboardButton("Send receipt to user",callback_data=receipt_data)])
+            await render(q.message, f"ℹ️ {label}. No duplicate renewal was applied.",
+                         InlineKeyboardMarkup(rows), True)
             return
-        receipt = chat_button(
-            "Send receipt to user", uid, name, receipt_text(name, exp)
-        )
+        receipt_data = f"t:{uid}:{token}"
+        rows = [[InlineKeyboardButton("Send receipt to user", callback_data=receipt_data)]] if len(receipt_data.encode()) <= 64 else []
+        rows.append([InlineKeyboardButton("View member", callback_data=f"u:{uid}"),back()])
         await render(
             q.message,
             f"✅ Saved: {name[:180]} (ID {uid})\nPlan: {label}\nExpiry: {fmt(exp)}",
-            InlineKeyboardMarkup(
-                [
-                    [receipt],
-                    [
-                        InlineKeyboardButton("View member", callback_data=f"u:{uid}"),
-                        back(),
-                    ],
-                ]
-            ),
+            InlineKeyboardMarkup(rows),
             True,
         )
     elif action == "r":
@@ -954,13 +1060,46 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await q.message.reply_text(f"{uid}: no timed subscription found.")
             return
         name = row[0] or str(uid)
+        text = renewal_text(name,row[1],await channel_title(ctx.bot))
         try:
-            await ctx.bot.send_message(uid, renewal_text(row[0], row[1]))
-            await q.message.reply_text(f"Renewal message sent to {name}.")
-        except Exception:
-            await q.message.reply_text(
-                f"Could not send to {name}. Use Open chat instead."
-            )
+            await ctx.bot.send_message(uid,text)
+            await q.message.reply_text("✅ Renewal reminder sent.")
+        except (Forbidden, BadRequest) as e:
+            if isinstance(e,BadRequest) and not any(x in str(e).lower() for x in ("chat not found","user is deactivated")):
+                raise
+            fallback = "Telegram doesn't allow this bot to DM this user yet. You can copy and send the reminder yourself.\n\n"+text
+            try:
+                await q.message.reply_text(fallback,reply_markup=receipt_buttons(uid,name,text))
+            except BadRequest:
+                await q.message.reply_text(fallback)
+
+
+ADMIN_COMMANDS = [
+    BotCommand("start","Open subscription dashboard"),
+    BotCommand("stats","Show subscription statistics"),
+    BotCommand("list","List subscribers"),
+    BotCommand("pending","Review pending approvals"),
+    BotCommand("expiring","View upcoming expirations"),
+    BotCommand("find","Find a subscriber"),
+    BotCommand("add","Add or renew a subscription"),
+    BotCommand("revoke","Remove a subscriber now"),
+    BotCommand("export","Export subscriber records"),
+]
+_command_menu_cache = {}
+
+
+async def ensure_command_menu(bot, admin_id):
+    now = time.monotonic()
+    if now - _command_menu_cache.get(admin_id,-1e9) < 3600:
+        return
+    try:
+        await asyncio.gather(
+            bot.set_my_commands(ADMIN_COMMANDS,scope=BotCommandScopeChat(admin_id)),
+            bot.set_my_commands([BotCommand("start","Start the bot")],scope=BotCommandScopeDefault()),
+        )
+        _command_menu_cache[admin_id] = now
+    except Exception as e:
+        print(f"command menu registration failed: {type(e).__name__}")
 
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -969,6 +1108,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "👋 Subscription manager\n\nChoose an admin action. Existing slash commands still work.",
             reply_markup=menu(),
         )
+        await ensure_command_menu(ctx.bot, update.effective_chat.id)
     else:
         await update.message.reply_text("This bot manages channel subscriptions.")
 
@@ -1130,10 +1270,26 @@ async def capture_processing_error(update, ctx):
     ctx.application.bot_data.setdefault("processing_errors", []).append(ctx.error)
 
 
+_bot_identity = None
+
+
+class CachedIdentityBot(ExtBot):
+    async def get_me(self, **kwargs):
+        global _bot_identity
+        now = time.monotonic()
+        if (not self._initialized and _bot_identity and
+                _bot_identity[0] == self.token and now - _bot_identity[1] < 300):
+            self._bot_user = User.de_json(_bot_identity[2], self)
+            return self._bot_user
+        user = await super().get_me(**kwargs)
+        _bot_identity = (self.token, now, user.to_dict())
+        return user
+
+
 def build_app() -> Application:
-    app = Application.builder().token(BOT_TOKEN).updater(None).build()
+    app = Application.builder().bot(CachedIdentityBot(BOT_TOKEN)).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunx]:"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunxt]:"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("find", find_cmd))
