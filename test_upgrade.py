@@ -317,32 +317,39 @@ def test_cached_bot_identity_no_additional_network(monkeypatch):
 
 
 @pytest.mark.usefixtures("clean")
-def test_receipt_has_channel_dates_and_only_sends_once(monkeypatch):
+def test_receipt_prepares_dates_without_sending_or_marking(monkeypatch):
     monkeypatch.setattr(bot,"_channel_title",None)
     action=bot.new_action()
-    bot.apply_plan(301,"Member","M1",action)
+    bot.apply_plan(301,"Member (@member)", "M1", action)
     tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
-    outcome, text, _=asyncio.run(bot.send_receipt(tg,301,action))
-    assert outcome=="sent"
-    assert "Example channel" in text and "Activated:" in text and "Start:" in text and "Expiry:" in text
-    tg.send_message.assert_awaited_once_with(301,text)
-    assert asyncio.run(bot.send_receipt(tg,301,action))[0]=="already"
-    tg.send_message.assert_awaited_once()
+    outcome,text,name=asyncio.run(bot.prepare_receipt(tg,301,action))
+    assert outcome=="ready"
+    assert all(x in text for x in ("Example channel", "Activated:", "Start:", "Expiry:"))
+    buttons=[b for row in bot.receipt_buttons(301,name,text).inline_keyboard for b in row]
+    assert any("copy_text" in b.to_dict() for b in buttons)
+    assert any(b.url and b.url.startswith("https://t.me/member?text=") for b in buttons)
+    assert asyncio.run(bot.prepare_receipt(tg,301,action))[0]=="ready"
+    tg.send_message.assert_not_awaited()
+    with bot.db() as c:
+        assert c.execute("SELECT receipt_sent_at FROM subscription_actions WHERE action_id=%s",(action,)).fetchone()[0] is None
+    bot.apply_plan(301,"Member (@member)","M1",bot.new_action())
+    assert asyncio.run(bot.prepare_receipt(tg,301,action))[0]=="changed"
 
 
 @pytest.mark.usefixtures("clean")
-def test_receipt_no_start_falls_back_and_can_retry(monkeypatch):
-    from telegram.error import Forbidden
+def test_receipt_with_no_username_and_previously_marked_sent(monkeypatch):
     monkeypatch.setattr(bot,"_channel_title",None)
     action=bot.new_action()
-    bot.apply_plan(302,"Member","L",action)
-    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),
-                       send_message=AsyncMock(side_effect=Forbidden("Bot can't initiate conversation")))
-    outcome, text, name=asyncio.run(bot.send_receipt(tg,302,action))
-    assert outcome=="manual" and "Lifetime" in text
-    assert any("copy_text" in b.to_dict() for row in bot.receipt_buttons(302,name,text).inline_keyboard for b in row)
-    tg.send_message.side_effect=None
-    assert asyncio.run(bot.send_receipt(tg,302,action))[0]=="sent"
+    bot.apply_plan(302,"Unknown member","L",action)
+    with bot.db() as c:
+        c.execute("UPDATE subscription_actions SET receipt_sent_at=now() WHERE action_id=%s",(action,))
+    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
+    outcome,text,name=asyncio.run(bot.prepare_receipt(tg,302,action))
+    assert outcome=="ready" and "Lifetime" in text
+    buttons=[b for row in bot.receipt_buttons(302,name,text).inline_keyboard for b in row]
+    assert any("copy_text" in b.to_dict() for b in buttons)
+    assert any(b.url=="tg://user?id=302" and b.text=="Open user profile" for b in buttons)
+    tg.send_message.assert_not_awaited()
 
 
 def test_renewal_reminder_is_english_and_has_channel_expiry():
