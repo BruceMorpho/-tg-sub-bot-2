@@ -299,3 +299,65 @@ def test_approval_uses_stored_member_name_without_telegram_lookup():
     tg.get_chat_member.assert_not_awaited()
     assert bot.get_row(202)[0] == "New Member (@new_member)"
     assert "Saved:" in message.edit_text.call_args.args[0]
+
+
+def test_expired_callback_ack_does_not_drop_action():
+    from telegram.error import BadRequest
+    q = SimpleNamespace(answer=AsyncMock(side_effect=BadRequest("Query is too old and response timeout expired or query ID is invalid")))
+    asyncio.run(bot.answer_callback(q))
+
+
+def test_cached_bot_identity_no_additional_network(monkeypatch):
+    from telegram import User
+    b = bot.CachedIdentityBot(bot.BOT_TOKEN)
+    identity = User(12345,"Test bot",True,username="example_bot")
+    monkeypatch.setattr(bot,"_bot_identity",(bot.BOT_TOKEN,bot.time.monotonic(),identity.to_dict()))
+    assert asyncio.run(b.get_me()).id == 12345
+    assert b.bot.username == "example_bot"
+
+
+@pytest.mark.usefixtures("clean")
+def test_receipt_has_channel_dates_and_only_sends_once(monkeypatch):
+    monkeypatch.setattr(bot,"_channel_title",None)
+    action=bot.new_action()
+    bot.apply_plan(301,"Member","M1",action)
+    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
+    outcome, text, _=asyncio.run(bot.send_receipt(tg,301,action))
+    assert outcome=="sent"
+    assert "Example channel" in text and "Activated:" in text and "Start:" in text and "Expiry:" in text
+    tg.send_message.assert_awaited_once_with(301,text)
+    assert asyncio.run(bot.send_receipt(tg,301,action))[0]=="already"
+    tg.send_message.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("clean")
+def test_receipt_no_start_falls_back_and_can_retry(monkeypatch):
+    from telegram.error import Forbidden
+    monkeypatch.setattr(bot,"_channel_title",None)
+    action=bot.new_action()
+    bot.apply_plan(302,"Member","L",action)
+    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),
+                       send_message=AsyncMock(side_effect=Forbidden("Bot can't initiate conversation")))
+    outcome, text, name=asyncio.run(bot.send_receipt(tg,302,action))
+    assert outcome=="manual" and "Lifetime" in text
+    assert any("copy_text" in b.to_dict() for row in bot.receipt_buttons(302,name,text).inline_keyboard for b in row)
+    tg.send_message.side_effect=None
+    assert asyncio.run(bot.send_receipt(tg,302,action))[0]=="sent"
+
+
+def test_renewal_reminder_is_english_and_has_channel_expiry():
+    exp=datetime.now(timezone.utc)+timedelta(days=3)
+    text=bot.renewal_text("Example (@example) ", exp, "Example Channel")
+    assert "Example Channel" in text and "due to expire" in text and bot.fmt(exp) in text
+    assert "has expired" in bot.renewal_text("Example",datetime.now(timezone.utc)-timedelta(days=1),"Example Channel")
+
+
+def test_admin_commands_are_scoped_not_public(monkeypatch):
+    monkeypatch.setattr(bot,"_command_menu_cache",{})
+    tg=SimpleNamespace(set_my_commands=AsyncMock())
+    asyncio.run(bot.ensure_command_menu(tg,42))
+    calls=tg.set_my_commands.await_args_list
+    admin=next(c for c in calls if getattr(c.kwargs["scope"],"chat_id",None)==42)
+    public=next(c for c in calls if c.kwargs["scope"].type=="default")
+    assert "revoke" in [x.command for x in admin.args[0]]
+    assert [x.command for x in public.args[0]]==["start"]

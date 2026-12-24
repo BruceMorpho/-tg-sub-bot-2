@@ -2,6 +2,7 @@ import asyncio
 import json
 import hmac
 import os
+import time
 from http.server import BaseHTTPRequestHandler
 
 from telegram import Update
@@ -15,15 +16,22 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
 
 async def process(data: dict):
+    started = time.monotonic()
     app = build_app()
     await app.initialize()
+    initialized = time.monotonic()
     try:
         await app.process_update(Update.de_json(data, app.bot))
         errors = app.bot_data.get("processing_errors", [])
         if errors:
             raise errors[0]
     finally:
+        processed = time.monotonic()
         await app.shutdown()
+        if "callback_query" in data:
+            print(f"callback timing: init_ms={round((initialized-started)*1000)} "
+                  f"handler_ms={round((processed-initialized)*1000)} "
+                  f"total_ms={round((time.monotonic()-started)*1000)}")
 
 
 class handler(BaseHTTPRequestHandler):
