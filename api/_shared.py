@@ -567,34 +567,20 @@ def receipt_buttons(uid, name, text, copy_label="Copy receipt"):
     return InlineKeyboardMarkup(rows)
 
 
-async def send_receipt(bot, uid, token):
-    """Send only the exact saved plan receipt after an admin taps the button."""
+async def prepare_receipt(bot, uid, token):
+    """Read exact saved receipt data; only the admin sends the message."""
     title = await channel_title(bot)
-    with db() as c, c.transaction():
-        lock_user(c, uid)
-        row = c.execute("""SELECT created_at,receipt_plan,receipt_start,receipt_expiry,receipt_sent_at
+    with db() as c:
+        row = c.execute("""SELECT created_at,receipt_plan,receipt_start,receipt_expiry
                            FROM subscription_actions WHERE action_id=%s AND user_id=%s""",
                         (token, uid)).fetchone()
         if not row or not row[1]:
             return "unavailable", None, None
-        assigned, plan, start, expiry, already = row
+        assigned, plan, start, expiry = row
         current = c.execute("SELECT name,expires_at FROM subscriptions WHERE user_id=%s",(uid,)).fetchone()
         if not current or current[1] != expiry:
             return "changed", None, None
-        name = current[0] or str(uid)
-        message = detailed_receipt(title, plan, assigned, start, expiry)
-        if already:
-            return "already", message, name
-        try:
-            await bot.send_message(uid, message)
-        except Forbidden:
-            return "manual", message, name
-        except BadRequest as e:
-            if "chat not found" in str(e).lower() or "user is deactivated" in str(e).lower():
-                return "manual", message, name
-            raise
-        c.execute("UPDATE subscription_actions SET receipt_sent_at=now() WHERE action_id=%s",(token,))
-        return "sent", message, name
+        return "ready", detailed_receipt(title,plan,assigned,start,expiry), current[0] or str(uid)
 
 
 def chat_button(label: str, uid: int, name, text: str) -> InlineKeyboardButton:
@@ -604,7 +590,7 @@ def chat_button(label: str, uid: int, name, text: str) -> InlineKeyboardButton:
         return InlineKeyboardButton(
             label, url=f"https://t.me/{uname}?text={quote(text, safe='')}"
         )
-    return InlineKeyboardButton(label + " (open chat)", url=f"tg://user?id={uid}")
+    return InlineKeyboardButton("Open user profile", url=f"tg://user?id={uid}")
 
 
 async def remove_from_channel(bot, user_id: int):
@@ -1004,15 +990,11 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     uid = int(parts[1])
     if action == "t":
-        result, receipt, name = await send_receipt(ctx.bot, uid, ":".join(parts[2:]))
-        if result == "sent":
-            await q.message.reply_text("✅ Receipt sent to the subscriber.")
-        elif result == "already":
-            await q.message.reply_text("✅ Receipt was already sent.")
-        elif result == "manual":
-            text = "Telegram doesn't allow this bot to DM this user yet. Ask them to start the bot, or send the receipt from your account.\n\n" + receipt
+        result, receipt, name = await prepare_receipt(ctx.bot, uid, ":".join(parts[2:]))
+        if result == "ready":
+            text = "Receipt ready. Send it from your own Telegram account.\n\n" + receipt
             try:
-                await q.message.reply_text(text, reply_markup=receipt_buttons(uid,name,receipt))
+                await q.message.reply_text(text,reply_markup=receipt_buttons(uid,name,receipt))
             except BadRequest:
                 await q.message.reply_text(text)
         else:
@@ -1060,12 +1042,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             rows = [[back()]]
             receipt_data = f"t:{uid}:{token}"
             if label == "Already handled" and len(receipt_data.encode()) <= 64:
-                rows.insert(0,[InlineKeyboardButton("Send receipt to user",callback_data=receipt_data)])
+                rows.insert(0,[InlineKeyboardButton("Prepare receipt",callback_data=receipt_data)])
             await render(q.message, f"ℹ️ {label}. No duplicate renewal was applied.",
                          InlineKeyboardMarkup(rows), True)
             return
         receipt_data = f"t:{uid}:{token}"
-        rows = [[InlineKeyboardButton("Send receipt to user", callback_data=receipt_data)]] if len(receipt_data.encode()) <= 64 else []
+        rows = [[InlineKeyboardButton("Prepare receipt", callback_data=receipt_data)]] if len(receipt_data.encode()) <= 64 else []
         rows.append([InlineKeyboardButton("View member", callback_data=f"u:{uid}"),back()])
         await render(
             q.message,
