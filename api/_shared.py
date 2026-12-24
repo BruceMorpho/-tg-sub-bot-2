@@ -4,6 +4,9 @@ import io
 import logging
 import os
 import re
+import secrets
+import json
+import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -40,7 +43,8 @@ RECEIPT_TEXT = os.environ.get(
     "Hi {name}, unga subscription activate aayiduchu. Plan: {plan}. Expiry: {date}. Thank you!",
 )
 
-PAGE_SIZE = 30
+PAGE_SIZE = 8
+BACKUP_DAYS = 14
 
 
 # ---------------------------------------------------------------- database
@@ -51,57 +55,306 @@ def db():
     global _ready
     c = psycopg.connect(DATABASE_URL, autocommit=True)
     if not _ready:
-        c.execute(
-            """CREATE TABLE IF NOT EXISTS subscriptions (
-                   user_id BIGINT PRIMARY KEY,
-                   name TEXT,
-                   expires_at TIMESTAMPTZ)"""  # expires_at NULL = lifetime
-        )
-        c.execute("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS name TEXT")
-        c.execute("ALTER TABLE subscriptions ALTER COLUMN expires_at DROP NOT NULL")
-        _ready = True
+        try:
+            with c.transaction():
+                # Concurrent cold starts must not race on schema initialization.
+                c.execute("SELECT pg_advisory_xact_lock(84932711021)")
+                c.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
+                    user_id BIGINT PRIMARY KEY, name TEXT, expires_at TIMESTAMPTZ)""")
+                c.execute(
+                    "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS name TEXT"
+                )
+                c.execute(
+                    "ALTER TABLE subscriptions ALTER COLUMN expires_at DROP NOT NULL"
+                )
+                c.execute(
+                    "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS plan_label TEXT"
+                )
+                c.execute(
+                    """CREATE TABLE IF NOT EXISTS pending_subscriptions (
+                    user_id BIGINT PRIMARY KEY, name TEXT NOT NULL,
+                    joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    action_id TEXT NOT NULL, notified BOOLEAN NOT NULL DEFAULT false)"""
+                )
+                c.execute("""CREATE TABLE IF NOT EXISTS subscription_actions (
+                    action_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+                c.execute(
+                    """CREATE TABLE IF NOT EXISTS removal_requests (
+                    action_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL,
+                    subscription_exists BOOLEAN NOT NULL, expected_expiry TIMESTAMPTZ,
+                    pending_action TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())"""
+                )
+                c.execute("""CREATE TABLE IF NOT EXISTS subscription_backups (
+                    backup_date DATE PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    payload JSONB NOT NULL)""")
+            _ready = True
+        except Exception:
+            c.close()
+            raise
     return c
 
 
+def new_action():
+    return secrets.token_hex(8)
+
+
+def lock_user(c, user_id):
+    c.execute("SELECT pg_advisory_xact_lock(%s)", (user_id,))
+
+
+def parse_plan(plan):
+    plan = plan.strip().upper()
+    if plan in ("L", "LIFE", "LIFETIME"):
+        return "L", 0, "Lifetime"
+    if plan.startswith("M") and plan[1:].isdigit():
+        kind, amount = "M", int(plan[1:])
+    elif plan.endswith("M") and plan[:-1].isdigit():
+        kind, amount = "M", int(plan[:-1])
+    elif plan.isdigit():
+        kind, amount = "D", int(plan)
+    else:
+        raise ValueError("Invalid plan")
+    if not 1 <= amount <= (120 if kind == "M" else 3650):
+        raise ValueError("Plan duration out of range")
+    return (
+        kind,
+        amount,
+        f"{amount} {'month' if kind == 'M' else 'day'}{'s' if amount != 1 else ''}",
+    )
+
+
+def apply_plan(user_id, name, plan, action_id):
+    """Atomic exactly-once plan application for a shared button intent or update."""
+    kind, amount, label = parse_plan(plan)
+    with db() as c, c.transaction():
+        lock_user(c, user_id)
+        if action_id.startswith("j"):
+            intent = c.execute(
+                "SELECT action_id FROM pending_subscriptions WHERE user_id=%s",
+                (user_id,),
+            ).fetchone()
+            seen = c.execute(
+                "SELECT 1 FROM subscription_actions WHERE action_id=%s", (action_id,)
+            ).fetchone()
+            if not seen and (not intent or intent[0] != action_id):
+                return False, None, "This join approval is no longer current"
+        claimed = c.execute(
+            """INSERT INTO subscription_actions(action_id, user_id)
+            VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING action_id""",
+            (action_id, user_id),
+        ).fetchone()
+        current = c.execute(
+            "SELECT name, expires_at FROM subscriptions WHERE user_id=%s", (user_id,)
+        ).fetchone()
+        if not claimed:
+            return False, current[1] if current else None, "Already handled"
+        if current and current[1] is None and kind != "L":
+            # A timed renewal must never demote a lifetime member by accident.
+            c.execute("DELETE FROM pending_subscriptions WHERE user_id=%s", (user_id,))
+            return True, None, "Lifetime (unchanged)"
+        if kind == "L":
+            exp = c.execute(
+                """INSERT INTO subscriptions(user_id,name,expires_at,plan_label)
+                VALUES (%s,%s,NULL,%s) ON CONFLICT(user_id) DO UPDATE SET
+                name=EXCLUDED.name,expires_at=NULL,plan_label=EXCLUDED.plan_label
+                RETURNING expires_at""",
+                (user_id, name, label),
+            ).fetchone()[0]
+        else:
+            interval = "months" if kind == "M" else "days"
+            # interval is selected exclusively from the fixed two values above.
+            exp = c.execute(
+                f"""INSERT INTO subscriptions(user_id,name,expires_at,plan_label)
+                VALUES (%s,%s,now()+make_interval({interval} => %s),%s)
+                ON CONFLICT(user_id) DO UPDATE SET name=EXCLUDED.name,
+                expires_at=GREATEST(subscriptions.expires_at,now())+make_interval({interval} => %s),
+                plan_label=EXCLUDED.plan_label RETURNING expires_at""",
+                (user_id, name, amount, label, amount),
+            ).fetchone()[0]
+        c.execute("DELETE FROM pending_subscriptions WHERE user_id=%s", (user_id,))
+        return True, exp, label
+
+
 def set_days(user_id: int, name: str, days: int):
-    """Create or extend a timed subscription. Returns new expiry."""
-    with db() as c:
-        return c.execute(
-            """INSERT INTO subscriptions (user_id, name, expires_at)
-               VALUES (%s, %s, now() + make_interval(days => %s))
-               ON CONFLICT (user_id) DO UPDATE
-               SET name = EXCLUDED.name,
-                   expires_at = GREATEST(COALESCE(subscriptions.expires_at, now()), now())
-                                + make_interval(days => %s)
-               RETURNING expires_at""",
-            (user_id, name, days, days),
-        ).fetchone()[0]
+    return apply_plan(user_id, name, str(days), new_action())[1]
 
 
 def set_months(user_id: int, name: str, months: int):
-    """Create or extend a subscription by calendar months. Returns new expiry."""
-    with db() as c:
-        return c.execute(
-            """INSERT INTO subscriptions (user_id, name, expires_at)
-               VALUES (%s, %s, now() + make_interval(months => %s))
-               ON CONFLICT (user_id) DO UPDATE
-               SET name = EXCLUDED.name,
-                   expires_at = GREATEST(COALESCE(subscriptions.expires_at, now()), now())
-                                + make_interval(months => %s)
-               RETURNING expires_at""",
-            (user_id, name, months, months),
-        ).fetchone()[0]
+    return apply_plan(user_id, name, f"M{months}", new_action())[1]
 
 
 def set_lifetime(user_id: int, name: str):
+    return apply_plan(user_id, name, "L", new_action())[1]
+
+
+def record_pending(user_id, name):
+    with db() as c, c.transaction():
+        lock_user(c, user_id)
+        active = c.execute(
+            """SELECT 1 FROM subscriptions WHERE user_id=%s
+            AND (expires_at IS NULL OR expires_at>=now())""",
+            (user_id,),
+        ).fetchone()
+        if active:
+            return (
+                new_action(),
+                True,
+                False,
+            )  # active member: optional renewal, not pending
+        row = c.execute(
+            """INSERT INTO pending_subscriptions(user_id,name,action_id)
+            VALUES (%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET name=EXCLUDED.name
+            RETURNING action_id,notified""",
+            (user_id, name, "j" + new_action()),
+        ).fetchone()
+        return row[0], row[1], True
+
+
+def pending_notified(user_id, action_id):
     with db() as c:
         c.execute(
-            """INSERT INTO subscriptions (user_id, name, expires_at)
-               VALUES (%s, %s, NULL)
-               ON CONFLICT (user_id) DO UPDATE
-               SET name = EXCLUDED.name, expires_at = NULL""",
-            (user_id, name),
+            "UPDATE pending_subscriptions SET notified=true WHERE user_id=%s AND action_id=%s",
+            (user_id, action_id),
         )
+
+
+def clear_pending(user_id):
+    with db() as c, c.transaction():
+        lock_user(c, user_id)
+        c.execute("DELETE FROM pending_subscriptions WHERE user_id=%s", (user_id,))
+
+
+def pending_page(page):
+    with db() as c:
+        total = c.execute("SELECT count(*) FROM pending_subscriptions").fetchone()[0]
+        page = min(max(page, 0), max(0, (total - 1) // PAGE_SIZE))
+        rows = c.execute(
+            """SELECT user_id,name,joined_at,action_id FROM pending_subscriptions
+            ORDER BY joined_at,user_id LIMIT %s OFFSET %s""",
+            (PAGE_SIZE, page * PAGE_SIZE),
+        ).fetchall()
+        return rows, total, page
+
+
+def pending_count():
+    with db() as c:
+        return c.execute("SELECT count(*) FROM pending_subscriptions").fetchone()[0]
+
+
+def subscriber_detail(user_id):
+    with db() as c:
+        return c.execute(
+            "SELECT name,expires_at,plan_label FROM subscriptions WHERE user_id=%s",
+            (user_id,),
+        ).fetchone()
+
+
+def pending_detail(user_id):
+    with db() as c:
+        return c.execute(
+            "SELECT name,joined_at,action_id FROM pending_subscriptions WHERE user_id=%s",
+            (user_id,),
+        ).fetchone()
+
+
+def request_removal(user_id):
+    with db() as c, c.transaction():
+        lock_user(c, user_id)
+        row = c.execute(
+            "SELECT expires_at FROM subscriptions WHERE user_id=%s", (user_id,)
+        ).fetchone()
+        pending = c.execute(
+            "SELECT action_id FROM pending_subscriptions WHERE user_id=%s", (user_id,)
+        ).fetchone()
+        if not row and not pending:
+            return None
+        token = new_action()
+        c.execute(
+            """INSERT INTO removal_requests(action_id,user_id,subscription_exists,expected_expiry,pending_action)
+            VALUES (%s,%s,%s,%s,%s)""",
+            (
+                token,
+                user_id,
+                bool(row),
+                row[0] if row else None,
+                pending[0] if pending else None,
+            ),
+        )
+        return token
+
+
+async def confirm_removal(bot, user_id, token):
+    with db() as c, c.transaction():
+        lock_user(c, user_id)
+        intent = c.execute(
+            """SELECT subscription_exists,expected_expiry,pending_action FROM removal_requests
+            WHERE action_id=%s AND user_id=%s AND created_at>=now()-interval '15 minutes'""",
+            (token, user_id),
+        ).fetchone()
+        if not intent:
+            return False
+        row = c.execute(
+            "SELECT expires_at FROM subscriptions WHERE user_id=%s", (user_id,)
+        ).fetchone()
+        pending = c.execute(
+            "SELECT action_id FROM pending_subscriptions WHERE user_id=%s", (user_id,)
+        ).fetchone()
+        if (
+            bool(row),
+            row[0] if row else None,
+            pending[0] if pending else None,
+        ) != tuple(intent):
+            return False
+        await remove_from_channel(bot, user_id)
+        c.execute("DELETE FROM subscriptions WHERE user_id=%s", (user_id,))
+        c.execute("DELETE FROM pending_subscriptions WHERE user_id=%s", (user_id,))
+        c.execute("DELETE FROM removal_requests WHERE user_id=%s", (user_id,))
+        return True
+
+
+async def remove_if_expired(bot, user_id):
+    """Re-check under the same lock as renewals; never kick a renewed member."""
+    with db() as c, c.transaction():
+        lock_user(c, user_id)
+        row = c.execute(
+            "SELECT 1 FROM subscriptions WHERE user_id=%s AND expires_at<now()",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            return False
+        await remove_from_channel(bot, user_id)
+        c.execute("DELETE FROM subscriptions WHERE user_id=%s", (user_id,))
+        c.execute("DELETE FROM pending_subscriptions WHERE user_id=%s", (user_id,))
+        return True
+
+
+def backup_daily():
+    """One daily internal recovery snapshot, before destructive expiry work."""
+    day = datetime.now(TZ).date()
+    with db() as c, c.transaction():
+        c.execute(
+            """INSERT INTO subscription_backups(backup_date,payload) VALUES (%s,
+            jsonb_build_object('subscriptions',COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM subscriptions s),'[]'::jsonb),
+            'pending',COALESCE((SELECT jsonb_agg(to_jsonb(p)) FROM pending_subscriptions p),'[]'::jsonb)))
+            ON CONFLICT(backup_date) DO NOTHING""",
+            (day,),
+        )
+        c.execute(
+            "DELETE FROM subscription_backups WHERE backup_date < %s - %s",
+            (day, BACKUP_DAYS - 1),
+        )
+        # Old confirmation records are non-sensitive expiry metadata, not subscriber data.
+        c.execute(
+            "DELETE FROM removal_requests WHERE created_at < now()-interval '1 day'"
+        )
+
+
+def latest_backup():
+    with db() as c:
+        return c.execute(
+            "SELECT backup_date,payload FROM subscription_backups ORDER BY backup_date DESC LIMIT 1"
+        ).fetchone()
 
 
 def get_row(user_id: int):
@@ -118,25 +371,22 @@ def delete_user(user_id: int):
 
 def expired_users():
     with db() as c:
-        return c.execute(
-            """SELECT user_id, name FROM subscriptions
-               WHERE expires_at IS NOT NULL AND expires_at < now()"""
-        ).fetchall()
+        return c.execute("""SELECT user_id, name FROM subscriptions
+               WHERE expires_at IS NOT NULL AND expires_at < now()""").fetchall()
 
 
 def all_users():
     """Every subscriber, soonest expiry first, lifetime last."""
     with db() as c:
-        return c.execute(
-            """SELECT user_id, name, expires_at FROM subscriptions
-               ORDER BY expires_at NULLS LAST, user_id"""
-        ).fetchall()
+        return c.execute("""SELECT user_id, name, expires_at FROM subscriptions
+               ORDER BY expires_at NULLS LAST, user_id""").fetchall()
 
 
 def users_page(page: int):
     """One page of subscribers plus the total count."""
     with db() as c:
         total = c.execute("SELECT count(*) FROM subscriptions").fetchone()[0]
+        page = min(max(page, 0), max(0, (total - 1) // PAGE_SIZE))
         rows = c.execute(
             """SELECT user_id, name, expires_at FROM subscriptions
                ORDER BY expires_at NULLS LAST, user_id
@@ -166,16 +416,14 @@ def find_users(term: str):
 
 def stats():
     with db() as c:
-        return c.execute(
-            """SELECT
+        return c.execute("""SELECT
                  count(*),
                  count(*) FILTER (WHERE expires_at IS NULL),
                  count(*) FILTER (WHERE expires_at IS NOT NULL AND expires_at >= now()),
                  count(*) FILTER (WHERE expires_at >= now()
                                   AND expires_at < now() + interval '7 days'),
                  count(*) FILTER (WHERE expires_at < now())
-               FROM subscriptions"""
-        ).fetchone()
+               FROM subscriptions""").fetchone()
 
 
 def expiring_soon(days: int = 3):
@@ -224,7 +472,9 @@ def renewal_text(name, exp) -> str:
 
 def receipt_text(name, exp) -> str:
     plan = "Lifetime" if exp is None else "Timed"
-    date = "Never (Lifetime)" if exp is None else exp.astimezone(TZ).strftime("%d %b %Y")
+    date = (
+        "Never (Lifetime)" if exp is None else exp.astimezone(TZ).strftime("%d %b %Y")
+    )
     try:
         return RECEIPT_TEXT.format(name=plain_name(name), plan=plan, date=date)
     except Exception:
@@ -235,7 +485,9 @@ def chat_button(label: str, uid: int, name, text: str) -> InlineKeyboardButton:
     """Button that opens the user's chat with `text` pre-typed (sent from the owner's own account)."""
     uname = username_of(name)
     if uname:
-        return InlineKeyboardButton(label, url=f"https://t.me/{uname}?text={quote(text, safe='')}")
+        return InlineKeyboardButton(
+            label, url=f"https://t.me/{uname}?text={quote(text, safe='')}"
+        )
     return InlineKeyboardButton(label + " (open chat)", url=f"tg://user?id={uid}")
 
 
@@ -246,11 +498,16 @@ async def remove_from_channel(bot, user_id: int):
 
 
 async def notify_admins(bot, text: str, markup=None, parse_mode=None):
+    delivered = 0
     for aid in ADMIN_IDS:
         try:
-            await bot.send_message(aid, text, reply_markup=markup, parse_mode=parse_mode)
+            await bot.send_message(
+                aid, text, reply_markup=markup, parse_mode=parse_mode
+            )
+            delivered += 1
         except Exception as e:
-            print(f"notify {aid} failed: {e}")
+            print(f"admin notification failed: {type(e).__name__}")
+    return delivered
 
 
 async def send_expiry_alerts(bot, rows):
@@ -277,143 +534,423 @@ async def send_expiry_alerts(bot, rows):
             try:
                 await bot.send_message(aid, msg, reply_markup=full, parse_mode="HTML")
             except Exception as e:
-                print(f"alert {uid} -> {aid} failed, retrying without link: {e}")
+                print(f"expiry alert failed, retrying without link: {type(e).__name__}")
                 try:
-                    await bot.send_message(aid, msg, reply_markup=basic, parse_mode="HTML")
+                    await bot.send_message(
+                        aid, msg, reply_markup=basic, parse_mode="HTML"
+                    )
                 except Exception as e2:
-                    print(f"alert {uid} -> {aid} failed: {e2}")
+                    print(f"expiry alert failed: {type(e2).__name__}")
 
 
 def is_admin(update: Update) -> bool:
-    return bool(update.effective_user and update.effective_user.id in ADMIN_IDS)
+    return bool(
+        update.effective_user
+        and update.effective_user.id in ADMIN_IDS
+        and update.effective_chat
+        and update.effective_chat.type == "private"
+    )
 
 
-# ------------------------------------------------- 1) someone joins channel
+# ------------------------------------------------- dashboard & member administration
+
+
+def menu():
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📊 Dashboard", callback_data="d:stats"),
+                InlineKeyboardButton("👥 Subscribers", callback_data="p:0"),
+            ],
+            [
+                InlineKeyboardButton("🕒 Pending approvals", callback_data="n:0"),
+                InlineKeyboardButton("⏳ Expiring soon", callback_data="d:expiring"),
+            ],
+            [
+                InlineKeyboardButton("➕ Add / renew", callback_data="d:add"),
+                InlineKeyboardButton("🔎 Find", callback_data="d:find"),
+            ],
+            [
+                InlineKeyboardButton("💾 Backups", callback_data="d:backup"),
+                InlineKeyboardButton("⚙️ Settings", callback_data="d:settings"),
+            ],
+        ]
+    )
+
+
+def back():
+    return InlineKeyboardButton("🏠 Menu", callback_data="d:home")
+
+
+def plan_buttons(uid, token):
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(label, callback_data=f"s:{uid}:{plan}:{token}")
+                for label, plan in (
+                    ("1 Month", "M1"),
+                    ("3 Months", "M3"),
+                    ("6 Months", "M6"),
+                )
+            ],
+            [
+                InlineKeyboardButton("Lifetime", callback_data=f"s:{uid}:L:{token}"),
+                InlineKeyboardButton("Remove…", callback_data=f"k:{uid}"),
+            ],
+            [back()],
+        ]
+    )
+
+
+def dashboard_text():
+    total, life, timed, week, expired = stats()
+    return (
+        "📊 Subscription dashboard\n\n"
+        f"Total: {total}\nLifetime: {life}\nActive (timed): {timed}\n"
+        f"Expiring in 7 days: {week}\nExpired, waiting for removal: {expired}\n"
+        f"Pending approvals: {pending_count()}\n\nChoose an action below."
+    )
+
+
+async def render(message, text, markup=None, edit=False):
+    if edit:
+        from telegram.error import BadRequest
+
+        try:
+            await message.edit_text(text, reply_markup=markup)
+        except BadRequest as e:
+            if "message is not modified" not in str(e).lower():
+                raise
+    else:
+        await message.reply_text(text, reply_markup=markup)
+
+
+async def report_failure(kind, error):
+    # Don't expose tokens, connection strings, SQL details, or user messages.
+    now = time.monotonic()
+    print(f"{kind} failed: {type(error).__name__}")
+    if now - _last_alert.get(kind, -1e9) < 300:
+        return
+    _last_alert[kind] = now
+    try:
+        from telegram import Bot
+
+        async with Bot(BOT_TOKEN) as bot:
+            await notify_admins(
+                bot,
+                f"⚠️ {kind} failed ({type(error).__name__}). Check Vercel runtime logs.",
+            )
+    except Exception as e:
+        print(f"failure alert unavailable: {type(e).__name__}")
+
+
+_last_alert = {}
+
+
 async def on_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cm = update.chat_member
     if cm is None or cm.chat.id != CHANNEL_ID:
         return
     old, new = cm.old_chat_member.status, cm.new_chat_member.status
-    joined = old in ("left", "kicked") and new == "member"
     user = cm.new_chat_member.user
-    if not joined or user.is_bot or user.id in ADMIN_IDS:
+    if user.is_bot or user.id in ADMIN_IDS:
         return
-
+    if new in ("left", "kicked"):
+        # Preserve subscription history; an unassigned member who left no longer needs approval.
+        clear_pending(user.id)
+        return
+    if not (old in ("left", "kicked") and new == "member"):
+        return
     name = display_name(user)
-    text = f"New member joined the channel\n\n{name}\nID: {user.id}\n\nHow long is their subscription?"
-    row = get_row(user.id)
-    if row:
-        text += f"\n\n(Already in DB: {fmt(row[1])})"
+    token, notified, is_pending = record_pending(user.id, name)
+    if not is_pending or notified:
+        return
+    text = f"🆕 New member joined\n\n{name}\nID: {user.id}\n\nChoose their subscription duration."
+    if await notify_admins(ctx.bot, text, plan_buttons(user.id, token)):
+        pending_notified(user.id, token)
+    else:
+        raise RuntimeError("Join notification could not be delivered")
 
-    uid = user.id
-    markup = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("1 Month", callback_data=f"s:{uid}:M1"),
-                InlineKeyboardButton("3 Months", callback_data=f"s:{uid}:M3"),
-                InlineKeyboardButton("6 Months", callback_data=f"s:{uid}:M6"),
-            ],
-            [
-                InlineKeyboardButton("Lifetime", callback_data=f"s:{uid}:L"),
-                InlineKeyboardButton("Remove now", callback_data=f"k:{uid}"),
-            ],
-        ]
+
+async def pending_page_ui(message, page=0, edit=False):
+    rows, total, page = pending_page(page)
+    text = f"🕒 Pending approvals ({total})\n\n"
+    buttons = []
+    for uid, name, joined, token in rows:
+        text += f"• {name[:100]} — since {fmt(joined)}\n"
+        buttons.append(
+            [InlineKeyboardButton(f"Review {name[:34]}", callback_data=f"u:{uid}")]
+        )
+    if not rows:
+        text += "Nobody is waiting for approval."
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("‹ Previous", callback_data=f"n:{page-1}"))
+    if (page + 1) * PAGE_SIZE < total:
+        nav.append(InlineKeyboardButton("Next ›", callback_data=f"n:{page+1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([back()])
+    await render(message, text, InlineKeyboardMarkup(buttons), edit)
+
+
+async def send_pending_reminder(bot):
+    rows, total, _ = pending_page(0)
+    if not total:
+        return 0
+    buttons = [
+        [InlineKeyboardButton(f"Review {name[:34]}", callback_data=f"u:{uid}")]
+        for uid, name, _, _ in rows
+    ]
+    buttons.append([InlineKeyboardButton("All pending approvals", callback_data="n:0")])
+    delivered = await notify_admins(
+        bot,
+        f"🕒 Reminder: {total} channel member(s) still need a subscription decision.",
+        InlineKeyboardMarkup(buttons),
     )
-    await notify_admins(ctx.bot, text, markup)
+    if not delivered:
+        raise RuntimeError("Pending reminder could not be delivered")
+    return total
 
 
-# --------------------------------------------- 2) owner taps a button
+async def show_subscriber(message, uid, edit=False):
+    row = subscriber_detail(uid)
+    pending = pending_detail(uid)
+    if pending:
+        name, joined, token = pending
+        text = f"🕒 Pending approval\n{name[:180]}\nID: {uid}\nJoined: {fmt(joined)}"
+        if row:
+            text += f"\nPrevious expiry: {fmt(row[1])}"
+    elif row:
+        name, exp, label = row
+        token = new_action()
+        status = (
+            "Lifetime"
+            if exp is None
+            else ("Active" if exp >= datetime.now(timezone.utc) else "Expired")
+        )
+        text = f"👤 {str(name or uid)[:180]}\nID: {uid}\nStatus: {status}\nPlan: {label or ('Lifetime' if exp is None else 'Timed')}\nExpiry: {fmt(exp)}"
+    else:
+        name = str(uid)
+        token = new_action()
+        text = f"👤 ID: {uid}\nNo subscription recorded. Select a plan to add this member manually."
+    await render(message, text, plan_buttons(uid, token), edit)
+
+
+async def show_removal_confirmation(message, uid, edit=False):
+    token = request_removal(uid)
+    if not token:
+        await render(
+            message,
+            f"No active or pending record for {uid}; no one was removed.",
+            menu(),
+            edit,
+        )
+        return
+    await render(
+        message,
+        f"⚠️ Remove member {uid} from this channel? This also removes their subscription record. Confirmation expires in 15 minutes.",
+        InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "Confirm removal", callback_data=f"x:{uid}:{token}"
+                    )
+                ],
+                [InlineKeyboardButton("Cancel", callback_data=f"u:{uid}"), back()],
+            ]
+        ),
+        edit,
+    )
+
+
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    if q.from_user.id not in ADMIN_IDS:
+    if not is_admin(update):
         await q.answer("Not allowed", show_alert=True)
         return
     await q.answer()
     parts = q.data.split(":")
-
-    # Pagination for /list: "p:<page>"
-    if parts[0] == "p":
+    action = parts[0]
+    if action == "d":
+        view = parts[1]
+        if view in ("home", "stats"):
+            await render(q.message, dashboard_text(), menu(), True)
+        elif view == "expiring":
+            rows = expiring_soon(7)
+            text = f"⏳ Expiring within 7 days ({len(rows)})\n\n"
+            for uid, name, exp in rows[:PAGE_SIZE]:
+                text += f"{str(name or uid)[:100]} — {fmt(exp)}\n"
+            buttons = [
+                [
+                    InlineKeyboardButton(
+                        f"Review {str(name or uid)[:34]}", callback_data=f"u:{uid}"
+                    )
+                ]
+                for uid, name, _ in rows[:PAGE_SIZE]
+            ]
+            if len(rows) > PAGE_SIZE:
+                text += "\nUse /expiring 7 for all upcoming expirations."
+            if not rows:
+                text += "No upcoming expirations."
+            buttons.append([back()])
+            await render(q.message, text, InlineKeyboardMarkup(buttons), True)
+        elif view == "add":
+            await render(
+                q.message,
+                "➕ Add or renew\n\nFind an existing subscriber using /find <name or ID>, or enter /add <Telegram user ID> to choose a plan with buttons.\nExample: /add 123456789",
+                InlineKeyboardMarkup([[back()]]),
+                True,
+            )
+        elif view == "find":
+            await render(
+                q.message,
+                "🔎 Search subscribers\n\nType /find followed by a name, username or Telegram user ID.",
+                InlineKeyboardMarkup([[back()]]),
+                True,
+            )
+        elif view == "settings":
+            await render(
+                q.message,
+                f"⚙️ Settings\n\nTime zone: {TZ.key}\nDaily expiry check: 00:00 UTC\nPending approvals: daily reminder\nBackups: {BACKUP_DAYS} daily internal snapshots\nPayment integration: off\n\nDeployment settings are managed in Vercel.",
+                InlineKeyboardMarkup([[back()]]),
+                True,
+            )
+        elif view == "backup":
+            snapshot = latest_backup()
+            status = (
+                f"Last snapshot: {snapshot[0]}"
+                if snapshot
+                else "First daily snapshot not created yet."
+            )
+            await render(
+                q.message,
+                f"💾 Backups\n\n{status}\nDaily snapshots retained for {BACKUP_DAYS} days inside this bot’s database. Export a copy separately for disaster recovery.",
+                InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "Export current CSV", callback_data="d:export"
+                            )
+                        ],
+                        [
+                            InlineKeyboardButton(
+                                "Download last snapshot", callback_data="d:snapshot"
+                            )
+                        ],
+                        [back()],
+                    ]
+                ),
+                True,
+            )
+        elif view == "export":
+            await export_message(q.message)
+        elif view == "snapshot":
+            snapshot = latest_backup()
+            if not snapshot:
+                await q.message.reply_text("No daily snapshot yet.")
+            else:
+                payload = io.BytesIO(
+                    json.dumps(
+                        snapshot[1], ensure_ascii=False, default=str, indent=2
+                    ).encode()
+                )
+                payload.name = f"subscription-backup-{snapshot[0]}.json"
+                await q.message.reply_document(
+                    payload, caption=f"Daily snapshot: {snapshot[0]}"
+                )
+        return
+    if action == "p":
         await send_list_page(q.message, int(parts[1]), edit=True)
         return
-
+    if action == "n":
+        await pending_page_ui(q.message, int(parts[1]), edit=True)
+        return
     uid = int(parts[1])
-
+    if action == "u":
+        await show_subscriber(q.message, uid, True)
+        return
+    if action == "k":
+        await show_removal_confirmation(q.message, uid, True)
+        return
+    if action == "x":
+        if await confirm_removal(ctx.bot, uid, parts[2]):
+            await render(q.message, f"✅ Removed member {uid}.", menu(), True)
+        else:
+            await render(
+                q.message,
+                "Confirmation expired or the record changed. No one was removed.",
+                menu(),
+                True,
+            )
+        return
     try:
         member = await ctx.bot.get_chat_member(CHANNEL_ID, uid)
         name = display_name(member.user)
     except Exception:
-        name = str(uid)
-
-    if parts[0] == "s":
-        if parts[2] == "L":
-            set_lifetime(uid, name)
-            exp = None
-            result = "Lifetime"
-        elif parts[2].startswith("M"):
-            months = int(parts[2][1:])
-            exp = set_months(uid, name, months)
-            result = f"{months} months, expires {fmt(exp)}"
-        else:  # old day-based buttons from earlier messages
-            exp = set_days(uid, name, int(parts[2]))
-            result = f"{parts[2]} days, expires {fmt(exp)}"
-        # Receipt button: opens the user's chat with the receipt pre-typed,
-        # so the owner sends it from their own Telegram account.
-        receipt = chat_button("Send receipt to user", uid, name, receipt_text(name, exp))
-        await q.edit_message_text(
-            f"Saved: {name} (ID {uid})\nPlan: {result}",
-            reply_markup=InlineKeyboardMarkup([[receipt]]),
+        row = get_row(uid)
+        name = (row[0] or str(uid)) if row else str(uid)
+    if action == "s":
+        # All copies of a new plan prompt have the same random ID. Legacy buttons
+        # share one deterministic per-message intent, preventing double taps.
+        token = (
+            parts[3]
+            if len(parts) == 4
+            else f"legacy:{q.message.chat_id}:{q.message.message_id}:{uid}"
         )
-    elif parts[0] == "r":
+        applied, exp, label = apply_plan(uid, name, parts[2], token)
+        if not applied:
+            await render(
+                q.message,
+                f"ℹ️ {label}. No duplicate renewal was applied.",
+                InlineKeyboardMarkup([[back()]]),
+                True,
+            )
+            return
+        receipt = chat_button(
+            "Send receipt to user", uid, name, receipt_text(name, exp)
+        )
+        await render(
+            q.message,
+            f"✅ Saved: {name[:180]} (ID {uid})\nPlan: {label}\nExpiry: {fmt(exp)}",
+            InlineKeyboardMarkup(
+                [
+                    [receipt],
+                    [
+                        InlineKeyboardButton("View member", callback_data=f"u:{uid}"),
+                        back(),
+                    ],
+                ]
+            ),
+            True,
+        )
+    elif action == "r":
         row = get_row(uid)
         if not row or row[1] is None:
-            await q.message.reply_text(f"{uid}: no active expiry found.")
+            await q.message.reply_text(f"{uid}: no timed subscription found.")
             return
         try:
             await ctx.bot.send_message(uid, renewal_text(row[0], row[1]))
             await q.message.reply_text(f"Renewal message sent to {name}.")
         except Exception:
             await q.message.reply_text(
-                f"Couldn't send to {name}. They haven't started the bot. Use Open chat instead."
+                f"Could not send to {name}. Use Open chat instead."
             )
-    elif parts[0] == "k":
-        try:
-            await remove_from_channel(ctx.bot, uid)
-            delete_user(uid)
-            await q.edit_message_text(f"Removed: {name} (ID {uid})")
-        except Exception as e:
-            await q.edit_message_text(f"Couldn't remove {name} (ID {uid}): {e}")
 
 
-# -------------------------------------------- 3) owner commands
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if is_admin(update):
         await update.message.reply_text(
-            "Owner commands:\n"
-            "/stats - totals and who expires this week\n"
-            "/find <name|id> - search a subscriber\n"
-            "/list - subscribers, page by page\n"
-            "/export - full list as a CSV file (backup)\n"
-            "/expiring [days] - who expires soon (default 3)\n"
-            "/add <user_id> <3m|6m|life> - add manually\n"
-            "/revoke <user_id> - remove now\n\n"
-            "When someone joins the channel, I'll message you here."
+            "👋 Subscription manager\n\nChoose an admin action. Existing slash commands still work.",
+            reply_markup=menu(),
         )
     else:
         await update.message.reply_text("This bot manages channel subscriptions.")
 
 
 async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return
-    total, life, timed, week, expired = stats()
-    await update.message.reply_text(
-        "Subscription stats\n\n"
-        f"Total: {total}\n"
-        f"Lifetime: {life}\n"
-        f"Active (timed): {timed}\n"
-        f"Expiring in 7 days: {week}\n"
-        f"Expired, waiting for removal: {expired}"
-    )
+    if is_admin(update):
+        await render(update.message, dashboard_text(), menu())
 
 
 async def find_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -425,54 +962,86 @@ async def find_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     rows = find_users(term)
     if not rows:
-        await update.message.reply_text(f"No match for '{term}'.")
+        await update.message.reply_text(f"No subscriber found for '{term}'.")
         return
-    lines = [f"{n or uid}\nID: {uid}\nExpires: {fmt(exp)}" for uid, n, exp in rows]
-    await update.message.reply_text("\n\n".join(lines))
+    if len(rows) == 1:
+        await show_subscriber(update.message, rows[0][0])
+        return
+    buttons = [
+        [InlineKeyboardButton(f"{str(name or uid)[:34]}", callback_data=f"u:{uid}")]
+        for uid, name, _ in rows[:20]
+    ]
+    buttons.append([back()])
+    await render(
+        update.message,
+        f"🔎 {len(rows)} matching subscribers",
+        InlineKeyboardMarkup(buttons),
+    )
 
 
 async def send_list_page(message, page: int, edit: bool = False):
     rows, total = users_page(page)
     pages = max(1, -(-total // PAGE_SIZE))
     page = min(max(page, 0), pages - 1)
+    text = f"👥 Subscribers ({total})\nPage {page+1}/{pages}\n\n"
+    buttons = []
+    for uid, name, exp in rows:
+        text += f"• {str(name or uid)[:100]} — {fmt(exp)}\n"
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"View {str(name or uid)[:34]}", callback_data=f"u:{uid}"
+                )
+            ]
+        )
     if not rows:
-        text = "No subscribers yet."
-        markup = None
-    else:
-        text = f"Subscribers {page * PAGE_SIZE + 1}-{page * PAGE_SIZE + len(rows)} of {total}\n\n"
-        text += "\n".join(f"{n or uid} ({uid}) - {fmt(exp)}" for uid, n, exp in rows)
-        nav = []
-        if page > 0:
-            nav.append(InlineKeyboardButton("Prev", callback_data=f"p:{page - 1}"))
-        if page < pages - 1:
-            nav.append(InlineKeyboardButton("Next", callback_data=f"p:{page + 1}"))
-        markup = InlineKeyboardMarkup([nav]) if nav else None
-    if edit:
-        await message.edit_text(text, reply_markup=markup)
-    else:
-        await message.reply_text(text, reply_markup=markup)
+        text += "No subscribers yet."
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("‹ Previous", callback_data=f"p:{page-1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("Next ›", callback_data=f"p:{page+1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([back()])
+    await render(message, text, InlineKeyboardMarkup(buttons), edit)
 
 
 async def list_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return
-    await send_list_page(update.message, 0)
+    if is_admin(update):
+        await send_list_page(update.message, 0)
 
 
 async def export_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return
+    if is_admin(update):
+        await export_message(update.message)
+
+
+def csv_safe(value):
+    value = value or ""
+    return "'" + value if value.lstrip()[:1] in ("=", "+", "-", "@") else value
+
+
+async def export_message(message):
     rows = all_users()
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["user_id", "name", "expires_at_utc", "plan"])
     for uid, name, exp in rows:
-        w.writerow([uid, name or "", "" if exp is None else exp.isoformat(), "lifetime" if exp is None else "timed"])
+        w.writerow(
+            [
+                uid,
+                csv_safe(name),
+                "" if exp is None else exp.isoformat(),
+                "lifetime" if exp is None else "timed",
+            ]
+        )
     data = io.BytesIO(buf.getvalue().encode("utf-8"))
     data.name = f"subscribers_{datetime.now(TZ).strftime('%Y%m%d')}.csv"
     life = sum(1 for _, _, e in rows if e is None)
-    await update.message.reply_document(
-        data, caption=f"Total: {len(rows)} | Lifetime: {life} | Timed: {len(rows) - life}"
+    await message.reply_document(
+        data,
+        caption=f"Total: {len(rows)} | Lifetime: {life} | Timed: {len(rows) - life}",
     )
 
 
@@ -485,7 +1054,9 @@ async def expiring_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         days = 3
     rows = expiring_soon(days)
     if not rows:
-        await update.message.reply_text(f"No subscriptions expiring in the next {days} day(s).")
+        await update.message.reply_text(
+            f"No subscriptions expiring in the next {days} day(s)."
+        )
         return
     await send_expiry_alerts(ctx.bot, rows)
 
@@ -494,18 +1065,22 @@ async def add_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     try:
-        uid, plan = int(ctx.args[0]), ctx.args[1].lower()
-        if plan in ("life", "lifetime"):
-            set_lifetime(uid, str(uid))
-            await update.message.reply_text(f"{uid}: Lifetime")
-        elif plan.endswith("m"):
-            exp = set_months(uid, str(uid), int(plan[:-1]))
-            await update.message.reply_text(f"{uid}: expires {fmt(exp)}")
-        else:
-            exp = set_days(uid, str(uid), int(plan))
-            await update.message.reply_text(f"{uid}: expires {fmt(exp)}")
-    except (IndexError, ValueError):
-        await update.message.reply_text("Usage: /add <user_id> <3m|6m|life>")
+        uid = int(ctx.args[0])
+        if uid <= 0 or uid > 2**63 - 1:
+            raise ValueError()
+        if len(ctx.args) == 1:
+            await show_subscriber(update.message, uid)
+            return
+        row = get_row(uid)
+        name = (row[0] or str(uid)) if row else str(uid)
+        applied, exp, label = apply_plan(
+            uid, name, ctx.args[1], f"command:{update.update_id}"
+        )
+        await update.message.reply_text(
+            f"{uid}: {label}. Expiry: {fmt(exp)}" if applied else f"{uid}: {label}."
+        )
+    except (ValueError, IndexError):
+        await update.message.reply_text("Usage: /add <user_id> [1m|3m|6m|life|days]")
 
 
 async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -513,21 +1088,27 @@ async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     try:
         uid = int(ctx.args[0])
+        if uid <= 0 or uid > 2**63 - 1:
+            raise ValueError()
     except (IndexError, ValueError):
         await update.message.reply_text("Usage: /revoke <user_id>")
         return
-    try:
-        await remove_from_channel(ctx.bot, uid)
-        delete_user(uid)
-        await update.message.reply_text(f"{uid} removed.")
-    except Exception as e:
-        await update.message.reply_text(f"Couldn't remove {uid}: {e}")
+    await show_removal_confirmation(update.message, uid)
+
+
+async def pending_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if is_admin(update):
+        await pending_page_ui(update.message)
+
+
+async def capture_processing_error(update, ctx):
+    ctx.application.bot_data.setdefault("processing_errors", []).append(ctx.error)
 
 
 def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrp]:"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunx]:"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("find", find_cmd))
@@ -536,4 +1117,6 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("expiring", expiring_cmd))
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("revoke", revoke_cmd))
+    app.add_handler(CommandHandler("pending", pending_cmd))
+    app.add_error_handler(capture_processing_error)
     return app
