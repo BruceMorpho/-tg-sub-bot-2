@@ -1,6 +1,8 @@
 """Single Vercel entrypoint: routes /api/webhook, /api/cron and /api/setup."""
+
 import asyncio
 import json
+import hmac
 import os
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
@@ -8,9 +10,11 @@ from urllib.parse import parse_qs, urlsplit
 try:
     from api.webhook import WEBHOOK_SECRET, process
     from api.cron import run
+    from api._shared import report_failure
 except ImportError:  # running from inside api/
     from webhook import WEBHOOK_SECRET, process
     from cron import run
+    from _shared import report_failure
 
 from telegram import Bot
 
@@ -36,14 +40,25 @@ class handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0].rstrip("/")
         if path != "/api/webhook":
             return self._reply(404)
-        if self.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+        if os.environ.get("VERCEL_ENV") == "preview":
+            return self._reply(403, b"Production webhook only")
+        supplied = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not WEBHOOK_SECRET or not hmac.compare_digest(supplied, WEBHOOK_SECRET):
             return self._reply(403)
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         try:
-            asyncio.run(process(json.loads(body)))
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            data = json.loads(body)
+            if not isinstance(data, dict):
+                raise ValueError()
+        except (ValueError, TypeError):
+            return self._reply(400)
+        try:
+            asyncio.run(process(data))
         except Exception as e:
-            print("webhook error:", e)
-        self._reply(200)  # always 200 so Telegram doesn't retry forever
+            asyncio.run(report_failure("Telegram webhook", e))
+            # Let Telegram retry transient failures; plan actions are idempotent.
+            return self._reply(503)
+        self._reply(200)
 
     def do_GET(self):
         parts = urlsplit(self.path)
@@ -52,13 +67,26 @@ class handler(BaseHTTPRequestHandler):
             secret = os.environ.get("CRON_SECRET", "")
             if not secret or self.headers.get("Authorization") != f"Bearer {secret}":
                 return self._reply(401)
-            result = asyncio.run(run())
+            if os.environ.get("VERCEL_ENV") == "preview":
+                return self._reply(403, b"Production cron only")
+            try:
+                result = asyncio.run(run())
+            except Exception as e:
+                asyncio.run(report_failure("Daily subscription check", e))
+                return self._reply(503, b"Daily check failed")
             return self._reply(200, json.dumps(result).encode(), "application/json")
         if path == "/api/setup":
             key = parse_qs(parts.query).get("key", [""])[0]
-            if not WEBHOOK_SECRET or key != WEBHOOK_SECRET:
+            if not WEBHOOK_SECRET or not hmac.compare_digest(key, WEBHOOK_SECRET):
                 return self._reply(403, b"forbidden")
-            url = f"https://{self.headers.get('Host')}/api/webhook"
+            if os.environ.get("VERCEL_ENV") == "preview":
+                return self._reply(403, b"Production setup only")
+            host = os.environ.get("VERCEL_PROJECT_PRODUCTION_URL") or self.headers.get(
+                "Host"
+            )
+            if not host or "/" in host or "@" in host:
+                return self._reply(400, b"Invalid host")
+            url = f"https://{host}/api/webhook"
             try:
                 asyncio.run(set_webhook(url))
             except Exception as e:

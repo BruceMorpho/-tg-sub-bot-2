@@ -41,3 +41,42 @@ curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 - Cron: `vercel.json` runs `/api/cron` daily at 00:00 UTC (05:30 AM IST).
 - Removal = ban then unban, so the person can rejoin with a new link after renewing.
 - If a removal fails, the user stays in the DB and is retried next day.
+
+## Admin dashboard and reliability
+
+- Open the bot in a **private chat** and run `/start` to access Dashboard,
+  Subscribers, Pending approvals, Expiring soon, Add / renew, Find, Backups,
+  and Settings. Existing slash commands remain supported; `/pending` shows
+  new members awaiting a decision and `/add <id>` opens a plan picker.
+- Unassigned new members are tracked until a plan is assigned or they leave;
+  the daily check reminds admins about outstanding approvals. No automatic
+  removal is performed solely for a pending approval.
+- A plan prompt uses a shared, atomic action ID, so duplicate taps and webhook
+  retries do not extend the same subscription twice. Existing lifetime members
+  are not accidentally shortened to a timed plan.
+- Manual removal requires a fresh confirmation, invalidated if the subscriber
+  is renewed before confirmation. The expiry job checks the record again before
+  removing a member. Subscriber details are accessible only in configured
+  admins' private chats.
+- Webhook processing failures return a retryable HTTP status instead of
+  silently acknowledging failed updates. Webhook/cron failures attempt to notify
+  configured admins and log the error type without revealing secrets.
+- Before the daily removal job, a snapshot of subscriptions and pending approvals
+  is saved in the **second bot's own database**, with 14 daily dates retained.
+  The Backups menu can download the latest JSON snapshot or export the current
+  list as CSV; keep an exported copy separately if you need recovery after
+  complete database loss. No external payment or backup service is configured.
+- Preview deployments cannot process Telegram webhooks, change webhook
+  registration, or run cron jobs. The existing production webhook does not
+  need to change for a normal redeployment.
+
+The schema upgrade is additive and initialized automatically on first database
+access. It does **not** replace or delete existing subscription records. Keep
+this bot connected to its dedicated database, never the first bot's database.
+
+### Tests
+
+Run `pip install -r requirements-dev.txt` and `python -m pytest -q`. Tests use a
+throwaway local PostgreSQL server (or the CI-provided `bot_test` database), fake
+Telegram credentials, and mocked network operations, not the live bot. GitHub
+Actions runs these checks on pushes and pull requests.
