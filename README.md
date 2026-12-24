@@ -54,8 +54,8 @@ curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 - A plan prompt uses a shared, atomic action ID, so duplicate taps and webhook
   retries do not extend the same subscription twice. Existing lifetime members
   are not accidentally shortened to a timed plan.
-- Manual removal requires a fresh confirmation, invalidated if the subscriber
-  is renewed before confirmation. The expiry job checks the record again before
+- Manual removal is an immediate admin-only action (one tap), protected against
+  repeat delivery of the same button. The expiry job checks the record again before
   removing a member. Subscriber details are accessible only in configured
   admins' private chats.
 - Webhook processing failures return a retryable HTTP status instead of

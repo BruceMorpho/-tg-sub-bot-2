@@ -258,6 +258,47 @@ def pending_detail(user_id):
         ).fetchone()
 
 
+def member_records(user_id):
+    """Fetch subscription and pending records in one database round trip."""
+    with db() as c:
+        record = c.execute(
+            """SELECT s.user_id,s.name,s.expires_at,s.plan_label,
+                      p.user_id,p.name,p.joined_at,p.action_id
+               FROM (VALUES (%s::bigint)) v(uid)
+               LEFT JOIN subscriptions s ON s.user_id=v.uid
+               LEFT JOIN pending_subscriptions p ON p.user_id=v.uid""",
+            (user_id,),
+        ).fetchone()
+        return (record[1:4] if record[0] is not None else None,
+                record[5:8] if record[4] is not None else None)
+
+
+async def remove_now(bot, user_id, action_id):
+    """Direct administrator action; duplicate deliveries cannot remove twice."""
+    with db() as c, c.transaction():
+        lock_user(c, user_id)
+        if c.execute(
+            "SELECT 1 FROM subscription_actions WHERE action_id=%s", (action_id,)
+        ).fetchone():
+            return False
+        exists = c.execute(
+            """SELECT EXISTS(SELECT 1 FROM subscriptions WHERE user_id=%s)
+                   OR EXISTS(SELECT 1 FROM pending_subscriptions WHERE user_id=%s)""",
+            (user_id, user_id),
+        ).fetchone()[0]
+        if not exists:
+            return False
+        await remove_from_channel(bot, user_id)
+        c.execute("DELETE FROM subscriptions WHERE user_id=%s", (user_id,))
+        c.execute("DELETE FROM pending_subscriptions WHERE user_id=%s", (user_id,))
+        c.execute("DELETE FROM removal_requests WHERE user_id=%s", (user_id,))
+        c.execute(
+            "INSERT INTO subscription_actions(action_id,user_id) VALUES (%s,%s)",
+            (action_id, user_id),
+        )
+        return True
+
+
 def request_removal(user_id):
     with db() as c, c.transaction():
         lock_user(c, user_id)
@@ -414,16 +455,18 @@ def find_users(term: str):
         ).fetchall()
 
 
-def stats():
+def stats(include_pending=False):
     with db() as c:
-        return c.execute("""SELECT
+        counts = c.execute("""SELECT
                  count(*),
                  count(*) FILTER (WHERE expires_at IS NULL),
                  count(*) FILTER (WHERE expires_at IS NOT NULL AND expires_at >= now()),
                  count(*) FILTER (WHERE expires_at >= now()
                                   AND expires_at < now() + interval '7 days'),
-                 count(*) FILTER (WHERE expires_at < now())
+                 count(*) FILTER (WHERE expires_at < now()),
+                 (SELECT count(*) FROM pending_subscriptions)
                FROM subscriptions""").fetchone()
+        return counts if include_pending else counts[:5]
 
 
 def expiring_soon(days: int = 3):
@@ -595,20 +638,19 @@ def plan_buttons(uid, token):
             ],
             [
                 InlineKeyboardButton("Lifetime", callback_data=f"s:{uid}:L:{token}"),
-                InlineKeyboardButton("Remove…", callback_data=f"k:{uid}"),
+                InlineKeyboardButton("Remove now", callback_data=f"k:{uid}:{token}"),
             ],
-            [back()],
         ]
     )
 
 
 def dashboard_text():
-    total, life, timed, week, expired = stats()
+    total, life, timed, week, expired, pending = stats(include_pending=True)
     return (
         "📊 Subscription dashboard\n\n"
         f"Total: {total}\nLifetime: {life}\nActive (timed): {timed}\n"
         f"Expiring in 7 days: {week}\nExpired, waiting for removal: {expired}\n"
-        f"Pending approvals: {pending_count()}\n\nChoose an action below."
+        f"Pending approvals: {pending}\n\nChoose an action below."
     )
 
 
@@ -714,8 +756,7 @@ async def send_pending_reminder(bot):
 
 
 async def show_subscriber(message, uid, edit=False):
-    row = subscriber_detail(uid)
-    pending = pending_detail(uid)
+    row, pending = member_records(uid)
     if pending:
         name, joined, token = pending
         text = f"🕒 Pending approval\n{name[:180]}\nID: {uid}\nJoined: {fmt(joined)}"
@@ -737,31 +778,11 @@ async def show_subscriber(message, uid, edit=False):
     await render(message, text, plan_buttons(uid, token), edit)
 
 
-async def show_removal_confirmation(message, uid, edit=False):
-    token = request_removal(uid)
-    if not token:
-        await render(
-            message,
-            f"No active or pending record for {uid}; no one was removed.",
-            menu(),
-            edit,
-        )
-        return
-    await render(
-        message,
-        f"⚠️ Remove member {uid} from this channel? This also removes their subscription record. Confirmation expires in 15 minutes.",
-        InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "Confirm removal", callback_data=f"x:{uid}:{token}"
-                    )
-                ],
-                [InlineKeyboardButton("Cancel", callback_data=f"u:{uid}"), back()],
-            ]
-        ),
-        edit,
-    )
+async def direct_remove(message, bot, uid, token, edit=False):
+    removed = await remove_now(bot, uid, token)
+    text = (f"✅ Removed member {uid}." if removed
+            else f"No active or pending record for {uid}, or already handled.")
+    await render(message, text, None, edit)
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -871,7 +892,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await show_subscriber(q.message, uid, True)
         return
     if action == "k":
-        await show_removal_confirmation(q.message, uid, True)
+        intent = parts[2] if len(parts) > 2 else f"{q.message.chat_id}:{q.message.message_id}"
+        await direct_remove(q.message, ctx.bot, uid, f"remove:{uid}:{intent}", True)
         return
     if action == "x":
         if await confirm_removal(ctx.bot, uid, parts[2]):
@@ -884,13 +906,15 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 True,
             )
         return
-    try:
-        member = await ctx.bot.get_chat_member(CHANNEL_ID, uid)
-        name = display_name(member.user)
-    except Exception:
-        row = get_row(uid)
-        name = (row[0] or str(uid)) if row else str(uid)
     if action == "s":
+        row, pending = member_records(uid)
+        name = (pending[0] if pending else row[0] if row else None)
+        if not name:
+            try:
+                member = await ctx.bot.get_chat_member(CHANNEL_ID, uid)
+                name = display_name(member.user)
+            except Exception:
+                name = str(uid)
         # All copies of a new plan prompt have the same random ID. Legacy buttons
         # share one deterministic per-message intent, preventing double taps.
         token = (
@@ -929,6 +953,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not row or row[1] is None:
             await q.message.reply_text(f"{uid}: no timed subscription found.")
             return
+        name = row[0] or str(uid)
         try:
             await ctx.bot.send_message(uid, renewal_text(row[0], row[1]))
             await q.message.reply_text(f"Renewal message sent to {name}.")
@@ -1093,7 +1118,7 @@ async def revoke_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except (IndexError, ValueError):
         await update.message.reply_text("Usage: /revoke <user_id>")
         return
-    await show_removal_confirmation(update.message, uid)
+    await direct_remove(update.message, ctx.bot, uid, f"remove-command:{update.update_id}")
 
 
 async def pending_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
