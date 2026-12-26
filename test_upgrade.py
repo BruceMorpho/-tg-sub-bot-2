@@ -392,3 +392,95 @@ def test_expiring_review_prepares_reminder_not_plan_actions(monkeypatch):
     assert any(b.text=="Copy reminder" for b in buttons)
     assert not any(b.callback_data and b.callback_data.startswith(("s:","k:")) for b in buttons)
     tg.send_message.assert_not_awaited()
+
+
+@pytest.fixture
+def two_channels(clean, monkeypatch):
+    second = -1002222222222
+    monkeypatch.setattr(bot, "SECOND_CHANNEL_ID", second)
+    monkeypatch.setattr(bot, "CHANNEL_IDS", (bot.CHANNEL_ID, second))
+    monkeypatch.setattr(cron, "CHANNEL_IDS", (bot.CHANNEL_ID, second))
+    monkeypatch.delenv("DATABASE_URL_UNPOOLED", raising=False)
+    tok = bot._channel_scope.set(second)
+    try:
+        with bot.db() as conn:
+            conn.execute("TRUNCATE subscriptions,pending_subscriptions,subscription_actions,removal_requests,subscription_backups")
+    finally:
+        bot._channel_scope.reset(tok)
+    return second
+
+
+def test_isolated_records_and_expiry(two_channels):
+    uid = 500
+    bot.apply_plan(uid, "Original", "L", bot.new_action())
+    bot.backup_daily()
+    fake = SimpleNamespace(ban_chat_member=AsyncMock(), unban_chat_member=AsyncMock())
+    scope = bot._channel_scope.set(two_channels)
+    try:
+        assert bot.get_row(uid) is None
+        assert bot.latest_backup() is None
+        bot.apply_plan(uid, "Secondary", "M1", bot.new_action())
+        bot.backup_daily()
+        with bot.db() as c:
+            c.execute("UPDATE subscriptions SET expires_at=now()-interval '1 day' WHERE user_id=%s", (uid,))
+        assert asyncio.run(bot.remove_if_expired(fake, uid))
+        assert bot.get_row(uid) is None
+    finally:
+        bot._channel_scope.reset(scope)
+    fake.ban_chat_member.assert_awaited_once_with(two_channels, uid)
+    assert bot.get_row(uid)[0] == "Original"
+    assert bot.get_row(uid)[1] is None
+    assert bot.latest_backup()[1]["subscriptions"][0]["name"] == "Original"
+
+
+def test_secondary_join_and_button_are_scoped(two_channels):
+    member = SimpleNamespace(id=501, is_bot=False, full_name="New visitor", username=None)
+    cm = SimpleNamespace(chat=SimpleNamespace(id=two_channels, title="Secondary"), old_chat_member=SimpleNamespace(status="left"), new_chat_member=SimpleNamespace(status="member", user=member))
+    fake = SimpleNamespace(send_message=AsyncMock(), get_chat_member=AsyncMock(), ban_chat_member=AsyncMock(), unban_chat_member=AsyncMock())
+    ctx = SimpleNamespace(bot=fake)
+    asyncio.run(bot.on_join(SimpleNamespace(chat_member=cm),ctx))
+    assert bot.pending_count() == 0
+    markup = fake.send_message.call_args.kwargs["reply_markup"]
+    data = markup.inline_keyboard[0][0].callback_data
+    assert data.startswith("2|s:501:")
+    assert all(len(b.callback_data.encode()) <= 64 for row in markup.inline_keyboard for b in row)
+    msg = SimpleNamespace(chat_id=42,message_id=12,edit_text=AsyncMock())
+    q = SimpleNamespace(data=data,answer=AsyncMock(),message=msg)
+    upd = SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(type="private"))
+    asyncio.run(bot.on_button(upd,ctx))
+    assert bot.get_row(501) is None
+    assert bot.active_channel() == bot.CHANNEL_ID
+    assert "Channel 2" in msg.edit_text.call_args.args[0]
+    scope = bot._channel_scope.set(two_channels)
+    try:
+        assert bot.get_row(501)[0] == "New visitor"
+        data = bot.plan_buttons(501,bot.new_action()).inline_keyboard[-1][-1].callback_data
+    finally:
+        bot._channel_scope.reset(scope)
+    q.data = data
+    asyncio.run(bot.on_button(upd,ctx))
+    fake.ban_chat_member.assert_awaited_once_with(two_channels,501)
+
+
+def test_cron_visits_both_channels(two_channels,monkeypatch):
+    visited=[]
+    async def fake():
+        visited.append(bot.active_channel())
+        return {"removed":1,"failed":0,"pending":0}
+    monkeypatch.setattr(cron,"run_channel",fake)
+    assert asyncio.run(cron.run()) == {"removed":2,"failed":0,"pending":0}
+    assert visited == [bot.CHANNEL_ID,two_channels]
+    assert bot.active_channel() == bot.CHANNEL_ID
+
+
+def test_channel_switch_and_legacy_callback(two_channels):
+    msg=SimpleNamespace(chat_id=42,message_id=13,edit_text=AsyncMock())
+    q=SimpleNamespace(data="c:2",answer=AsyncMock(),message=msg)
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(type="private"))
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=Mock())))
+    markup=msg.edit_text.call_args.kwargs["reply_markup"]
+    assert "Channel 2" in msg.edit_text.call_args.args[0]
+    assert any(b.callback_data=="2|p:0" for row in markup.inline_keyboard for b in row)
+    q.data="p:0"
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=Mock())))
+    assert "Channel 1" in msg.edit_text.call_args.args[0]
