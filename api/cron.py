@@ -7,7 +7,7 @@ from telegram import Bot
 
 try:
     from _shared import (
-        BOT_TOKEN,
+        BOT_TOKEN, CHANNEL_IDS, _channel_scope,
         expired_users,
         notify_admins,
         remove_if_expired,
@@ -19,7 +19,7 @@ try:
     )
 except ImportError:
     from api._shared import (
-        BOT_TOKEN,
+        BOT_TOKEN, CHANNEL_IDS, _channel_scope,
         expired_users,
         notify_admins,
         remove_if_expired,
@@ -33,7 +33,7 @@ except ImportError:
 REMIND_DAYS = int(os.environ.get("REMIND_DAYS", "3"))
 
 
-async def run():
+async def run_channel():
     # First preserve a recovery snapshot. A failed backup must not start removals.
     backup_daily()
     removed, failed = [], []
@@ -75,6 +75,26 @@ async def run():
     return {"removed": len(removed), "failed": len(failed), "pending": pending}
 
 
+
+async def run():
+    totals = {"removed": 0, "failed": 0, "pending": 0}
+    errors = []
+    for cid in CHANNEL_IDS:
+        scope = _channel_scope.set(cid)
+        try:
+            part = await run_channel()
+            for key in totals:
+                totals[key] += part[key]
+        except Exception as exc:
+            await report_failure(f"Daily subscription check (channel {cid})", exc)
+            errors.append(exc)
+        finally:
+            _channel_scope.reset(scope)
+    if errors:
+        raise RuntimeError("One or more channel daily checks failed") from errors[0]
+    return totals
+
+
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
         # Vercel Cron sends: Authorization: Bearer <CRON_SECRET>
@@ -98,3 +118,4 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(result).encode())
+

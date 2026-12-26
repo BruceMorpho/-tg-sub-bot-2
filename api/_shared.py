@@ -9,6 +9,7 @@ import secrets
 import json
 import time
 from datetime import datetime, timezone
+from contextvars import ContextVar
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -28,7 +29,35 @@ from telegram.ext import (
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHANNEL_ID = int(os.environ["CHANNEL_ID"])  # e.g. -1001234567890
+CHANNEL_ID = int(os.environ["CHANNEL_ID"])  # Existing channel; never replaced.
+SECOND_CHANNEL_ID = int(os.environ.get("SECOND_CHANNEL_ID") or 0)
+if SECOND_CHANNEL_ID == CHANNEL_ID:
+    SECOND_CHANNEL_ID = 0
+CHANNEL_IDS = (CHANNEL_ID, SECOND_CHANNEL_ID) if SECOND_CHANNEL_ID else (CHANNEL_ID,)
+_channel_scope = ContextVar("subscription_channel", default=CHANNEL_ID)
+
+
+def active_channel():
+    return _channel_scope.get()
+
+
+def channel_label():
+    return "Channel 2" if SECOND_CHANNEL_ID and active_channel() == SECOND_CHANNEL_ID else "Channel 1"
+
+
+def scoped_button(*args, **kwargs):
+    data = kwargs.get("callback_data")
+    if isinstance(data, str) and SECOND_CHANNEL_ID and active_channel() == SECOND_CHANNEL_ID:
+        if not data.startswith("c:"):
+            kwargs["callback_data"] = "2|" + data
+            if len(kwargs["callback_data"].encode()) > 64:
+                raise ValueError("Channel-specific callback too long")
+    return InlineKeyboardButton(*args, **kwargs)
+
+
+def scoped_text(text):
+    return f"【{channel_label()}】\n{text}" if SECOND_CHANNEL_ID else text
+
 DATABASE_URL = os.environ["DATABASE_URL"]
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
 TZ = ZoneInfo(os.environ.get("TZ_NAME", "Asia/Kolkata"))
@@ -52,13 +81,32 @@ BACKUP_DAYS = 14
 
 # ---------------------------------------------------------------- database
 _ready = False
+_extra_ready = set()
 
 
 def db():
     global _ready
-    c = psycopg.connect(DATABASE_URL, autocommit=True)
-    if not _ready:
-        try:
+    channel = active_channel()
+    if channel not in CHANNEL_IDS:
+        raise ValueError("Unknown channel scope")
+    extra = channel != CHANNEL_ID
+    # Session-level search_path requires an unpooled/direct connection.
+    url = (os.environ.get("DATABASE_URL_UNPOOLED") or DATABASE_URL) if extra else DATABASE_URL
+    if extra and "-pooler." in url:
+        raise RuntimeError("Secondary channel requires a direct database connection")
+    c = psycopg.connect(url, autocommit=True)
+    schema = "tg_subscription_" + str(abs(channel))
+    ready = channel in _extra_ready if extra else _ready
+    try:
+        if extra:
+            # Identifiers are built exclusively from validated integer IDs.
+            if not ready:
+                with c.transaction():
+                    c.execute("SELECT pg_advisory_xact_lock(84932711021)")
+                    c.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+            # No public fallback: secondary subscriptions cannot touch primary tables.
+            c.execute(f'SET search_path TO "{schema}"')
+        if not ready:
             with c.transaction():
                 # Concurrent cold starts must not race on schema initialization.
                 c.execute("SELECT pg_advisory_xact_lock(84932711021)")
@@ -94,10 +142,13 @@ def db():
                 c.execute("""CREATE TABLE IF NOT EXISTS subscription_backups (
                     backup_date DATE PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     payload JSONB NOT NULL)""")
-            _ready = True
-        except Exception:
-            c.close()
-            raise
+            if extra:
+                _extra_ready.add(channel)
+            else:
+                _ready = True
+    except Exception:
+        c.close()
+        raise
     return c
 
 
@@ -547,24 +598,30 @@ def detailed_receipt(channel, plan, assigned, start, expiry, name):
 
 
 _channel_title = None
+_extra_channel_titles = {}
 
 
 async def channel_title(bot):
     global _channel_title
     now = time.monotonic()
-    if _channel_title and now - _channel_title[0] < 300:
-        return _channel_title[1]
-    chat = await bot.get_chat(CHANNEL_ID)
+    cid = active_channel()
+    cached = _channel_title if cid == CHANNEL_ID else _extra_channel_titles.get(cid)
+    if cached and now - cached[0] < 300:
+        return cached[1]
+    chat = await bot.get_chat(cid)
     if not chat.title:
         raise RuntimeError("Channel title unavailable")
-    _channel_title = (now, chat.title)
+    if cid == CHANNEL_ID:
+        _channel_title = (now, chat.title)
+    else:
+        _extra_channel_titles[cid] = (now, chat.title)
     return chat.title
 
 
 def receipt_buttons(uid, name, text, copy_label="Copy receipt"):
     rows = []
     if len(text) <= 256:
-        rows.append([InlineKeyboardButton(copy_label, api_kwargs={"copy_text":{"text":text}})])
+        rows.append([scoped_button(copy_label, api_kwargs={"copy_text":{"text":text}})])
     rows.append([chat_button("Open user chat", uid, name, text)])
     return InlineKeyboardMarkup(rows)
 
@@ -590,16 +647,16 @@ def chat_button(label: str, uid: int, name, text: str) -> InlineKeyboardButton:
     """Button that opens the user's chat with `text` pre-typed (sent from the owner's own account)."""
     uname = username_of(name)
     if uname:
-        return InlineKeyboardButton(
+        return scoped_button(
             label, url=f"https://t.me/{uname}?text={quote(text, safe='')}"
         )
-    return InlineKeyboardButton("Open user profile", url=f"tg://user?id={uid}")
+    return scoped_button("Open user profile", url=f"tg://user?id={uid}")
 
 
 async def remove_from_channel(bot, user_id: int):
     """Kick, then unban so the user can rejoin later via a new link."""
-    await bot.ban_chat_member(CHANNEL_ID, user_id)
-    await bot.unban_chat_member(CHANNEL_ID, user_id, only_if_banned=True)
+    await bot.ban_chat_member(active_channel(), user_id)
+    await bot.unban_chat_member(active_channel(), user_id, only_if_banned=True)
 
 
 async def notify_admins(bot, text: str, markup=None, parse_mode=None):
@@ -607,7 +664,7 @@ async def notify_admins(bot, text: str, markup=None, parse_mode=None):
     for aid in ADMIN_IDS:
         try:
             await bot.send_message(
-                aid, text, reply_markup=markup, parse_mode=parse_mode
+                aid, scoped_text(text), reply_markup=markup, parse_mode=parse_mode
             )
             delivered += 1
         except Exception as e:
@@ -625,15 +682,16 @@ async def send_expiry_alerts(bot, rows):
             f"ID: <code>{uid}</code>\nExpires: {fmt(exp)}\n\n"
             f"<b>Renewal message:</b>\n<code>{html.escape(text)}</code>"
         )
-        via_bot = InlineKeyboardButton("Send renewal reminder", callback_data=f"r:{uid}")
+        msg = scoped_text(msg)
+        via_bot = scoped_button("Send renewal reminder", callback_data=f"r:{uid}")
         uname = username_of(name)
         if uname:
-            open_btn = InlineKeyboardButton(
+            open_btn = scoped_button(
                 "Open chat with message",
                 url=f"https://t.me/{uname}?text={quote(text, safe='')}",
             )
         else:
-            open_btn = InlineKeyboardButton("Open chat", url=f"tg://user?id={uid}")
+            open_btn = scoped_button("Open chat", url=f"tg://user?id={uid}")
         full = InlineKeyboardMarkup([[open_btn], [via_bot]])
         basic = InlineKeyboardMarkup([[via_bot]])
         for aid in ADMIN_IDS:
@@ -662,37 +720,41 @@ def is_admin(update: Update) -> bool:
 
 
 def menu():
+    channels = [[
+        scoped_button(("✓ " if active_channel() == CHANNEL_ID else "") + "Channel 1", callback_data="c:1"),
+        scoped_button(("✓ " if active_channel() == SECOND_CHANNEL_ID else "") + "Channel 2", callback_data="c:2"),
+    ]] if SECOND_CHANNEL_ID else []
     return InlineKeyboardMarkup(
-        [
+        channels + [
             [
-                InlineKeyboardButton("📊 Dashboard", callback_data="d:stats"),
-                InlineKeyboardButton("👥 Subscribers", callback_data="p:0"),
+                scoped_button("📊 Dashboard", callback_data="d:stats"),
+                scoped_button("👥 Subscribers", callback_data="p:0"),
             ],
             [
-                InlineKeyboardButton("🕒 Pending approvals", callback_data="n:0"),
-                InlineKeyboardButton("⏳ Expiring soon", callback_data="d:expiring"),
+                scoped_button("🕒 Pending approvals", callback_data="n:0"),
+                scoped_button("⏳ Expiring soon", callback_data="d:expiring"),
             ],
             [
-                InlineKeyboardButton("➕ Add / renew", callback_data="d:add"),
-                InlineKeyboardButton("🔎 Find", callback_data="d:find"),
+                scoped_button("➕ Add / renew", callback_data="d:add"),
+                scoped_button("🔎 Find", callback_data="d:find"),
             ],
             [
-                InlineKeyboardButton("💾 Backups", callback_data="d:backup"),
-                InlineKeyboardButton("⚙️ Settings", callback_data="d:settings"),
+                scoped_button("💾 Backups", callback_data="d:backup"),
+                scoped_button("⚙️ Settings", callback_data="d:settings"),
             ],
         ]
     )
 
 
 def back():
-    return InlineKeyboardButton("🏠 Menu", callback_data="d:home")
+    return scoped_button("🏠 Menu", callback_data="d:home")
 
 
 def plan_buttons(uid, token):
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(label, callback_data=f"s:{uid}:{plan}:{token}")
+                scoped_button(label, callback_data=f"s:{uid}:{plan}:{token}")
                 for label, plan in (
                     ("1 Month", "M1"),
                     ("3 Months", "M3"),
@@ -700,8 +762,8 @@ def plan_buttons(uid, token):
                 )
             ],
             [
-                InlineKeyboardButton("Lifetime", callback_data=f"s:{uid}:L:{token}"),
-                InlineKeyboardButton("Remove now", callback_data=f"k:{uid}:{token}"),
+                scoped_button("Lifetime", callback_data=f"s:{uid}:L:{token}"),
+                scoped_button("Remove now", callback_data=f"k:{uid}:{token}"),
             ],
         ]
     )
@@ -718,6 +780,10 @@ def dashboard_text():
 
 
 async def render(message, text, markup=None, edit=False):
+    text = scoped_text(text)
+    if SECOND_CHANNEL_ID and active_channel() == SECOND_CHANNEL_ID:
+        # Instructions refer to explicit secondary-channel command aliases.
+        text = re.sub(r"/(add|find|expiring|revoke)(?![\w])", r"/\g<1>2", text)
     if edit:
         from telegram.error import BadRequest
 
@@ -768,8 +834,17 @@ _last_alert = {}
 
 async def on_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cm = update.chat_member
-    if cm is None or cm.chat.id != CHANNEL_ID:
+    if cm is None or cm.chat.id not in CHANNEL_IDS:
         return
+    scope = _channel_scope.set(cm.chat.id)
+    try:
+        await on_join_scoped(update, ctx)
+    finally:
+        _channel_scope.reset(scope)
+
+
+async def on_join_scoped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    cm = update.chat_member
     old, new = cm.old_chat_member.status, cm.new_chat_member.status
     user = cm.new_chat_member.user
     if user.is_bot or user.id in ADMIN_IDS:
@@ -784,7 +859,7 @@ async def on_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     token, notified, is_pending = record_pending(user.id, name)
     if not is_pending or notified:
         return
-    text = f"🆕 New member joined\n\n{name}\nID: {user.id}\n\nChoose their subscription duration."
+    text = f"🆕 New member joined\n\nChannel: {getattr(cm.chat, 'title', None) or cm.chat.id}\n{name}\nID: {user.id}\n\nChoose their subscription duration."
     if await notify_admins(ctx.bot, text, plan_buttons(user.id, token)):
         pending_notified(user.id, token)
     else:
@@ -798,15 +873,15 @@ async def pending_page_ui(message, page=0, edit=False):
     for uid, name, joined, token in rows:
         text += f"• {name[:100]} — since {fmt(joined)}\n"
         buttons.append(
-            [InlineKeyboardButton(f"Review {name[:34]}", callback_data=f"u:{uid}")]
+            [scoped_button(f"Review {name[:34]}", callback_data=f"u:{uid}")]
         )
     if not rows:
         text += "Nobody is waiting for approval."
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("‹ Previous", callback_data=f"n:{page-1}"))
+        nav.append(scoped_button("‹ Previous", callback_data=f"n:{page-1}"))
     if (page + 1) * PAGE_SIZE < total:
-        nav.append(InlineKeyboardButton("Next ›", callback_data=f"n:{page+1}"))
+        nav.append(scoped_button("Next ›", callback_data=f"n:{page+1}"))
     if nav:
         buttons.append(nav)
     buttons.append([back()])
@@ -818,10 +893,10 @@ async def send_pending_reminder(bot):
     if not total:
         return 0
     buttons = [
-        [InlineKeyboardButton(f"Review {name[:34]}", callback_data=f"u:{uid}")]
+        [scoped_button(f"Review {name[:34]}", callback_data=f"u:{uid}")]
         for uid, name, _, _ in rows
     ]
-    buttons.append([InlineKeyboardButton("All pending approvals", callback_data="n:0")])
+    buttons.append([scoped_button("All pending approvals", callback_data="n:0")])
     delivered = await notify_admins(
         bot,
         f"🕒 Reminder: {total} channel member(s) still need a subscription decision.",
@@ -894,8 +969,33 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         await answer_callback(q, "Not allowed", show_alert=True)
         return
-    await answer_callback(q)
-    parts = q.data.split(":")
+    data = q.data
+    cid = CHANNEL_ID
+    if data.startswith("2|"):
+        if not SECOND_CHANNEL_ID:
+            await answer_callback(q, "Channel not configured", show_alert=True)
+            return
+        cid, data = SECOND_CHANNEL_ID, data[2:]
+    if data.startswith("c:"):
+        if data == "c:1":
+            cid = CHANNEL_ID
+        elif data == "c:2" and SECOND_CHANNEL_ID:
+            cid = SECOND_CHANNEL_ID
+        else:
+            await answer_callback(q, "Channel unavailable", show_alert=True)
+            return
+        data = "d:home"
+    scope = _channel_scope.set(cid)
+    try:
+        await answer_callback(q)
+        await on_button_scoped(update, ctx, data)
+    finally:
+        _channel_scope.reset(scope)
+
+
+async def on_button_scoped(update, ctx, data):
+    q = update.callback_query
+    parts = data.split(":")
     action = parts[0]
     if action == "d":
         view = parts[1]
@@ -908,7 +1008,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 text += f"{str(name or uid)[:100]} — {fmt(exp)}\n"
             buttons = [
                 [
-                    InlineKeyboardButton(
+                    scoped_button(
                         f"Remind {str(name or uid)[:34]}", callback_data=f"w:{uid}"
                     )
                 ]
@@ -954,12 +1054,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardMarkup(
                     [
                         [
-                            InlineKeyboardButton(
+                            scoped_button(
                                 "Export current CSV", callback_data="d:export"
                             )
                         ],
                         [
-                            InlineKeyboardButton(
+                            scoped_button(
                                 "Download last snapshot", callback_data="d:snapshot"
                             )
                         ],
@@ -1029,7 +1129,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         name = (pending[0] if pending else row[0] if row else None)
         if not name:
             try:
-                member = await ctx.bot.get_chat_member(CHANNEL_ID, uid)
+                member = await ctx.bot.get_chat_member(active_channel(), uid)
                 name = display_name(member.user)
             except Exception:
                 name = str(uid)
@@ -1045,13 +1145,13 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             rows = [[back()]]
             receipt_data = f"t:{uid}:{token}"
             if label == "Already handled" and len(receipt_data.encode()) <= 64:
-                rows.insert(0,[InlineKeyboardButton("Prepare receipt",callback_data=receipt_data)])
+                rows.insert(0,[scoped_button("Prepare receipt",callback_data=receipt_data)])
             await render(q.message, f"ℹ️ {label}. No duplicate renewal was applied.",
                          InlineKeyboardMarkup(rows), True)
             return
         receipt_data = f"t:{uid}:{token}"
-        rows = [[InlineKeyboardButton("Prepare receipt", callback_data=receipt_data)]] if len(receipt_data.encode()) <= 64 else []
-        rows.append([InlineKeyboardButton("View member", callback_data=f"u:{uid}"),back()])
+        rows = [[scoped_button("Prepare receipt", callback_data=receipt_data)]] if len(receipt_data.encode()) <= 64 else []
+        rows.append([scoped_button("View member", callback_data=f"u:{uid}"),back()])
         await render(
             q.message,
             f"✅ Saved: {name[:180]} (ID {uid})\nPlan: {label}\nExpiry: {fmt(exp)}",
@@ -1098,7 +1198,7 @@ async def ensure_command_menu(bot, admin_id):
         return
     try:
         await asyncio.gather(
-            bot.set_my_commands(ADMIN_COMMANDS,scope=BotCommandScopeChat(admin_id)),
+            bot.set_my_commands(ADMIN_COMMANDS + ([BotCommand(c.command + "2", c.description + " (Channel 2)") for c in ADMIN_COMMANDS if c.command != "start"] if SECOND_CHANNEL_ID else []),scope=BotCommandScopeChat(admin_id)),
             bot.set_my_commands([BotCommand("start","Start the bot")],scope=BotCommandScopeDefault()),
         )
         _command_menu_cache[admin_id] = now
@@ -1109,7 +1209,9 @@ async def ensure_command_menu(bot, admin_id):
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if is_admin(update):
         await update.message.reply_text(
-            "👋 Subscription manager\n\nChoose an admin action. Existing slash commands still work.",
+            ("👋 Subscription manager\n\nChoose Channel 1 (original) or Channel 2 (new).\n"
+             "Existing commands target Channel 1; add 2 to a command for Channel 2, e.g. /add2 or /find2."
+             if SECOND_CHANNEL_ID else "👋 Subscription manager\n\nChoose an admin action. Existing slash commands still work."),
             reply_markup=menu(),
         )
         await ensure_command_menu(ctx.bot, update.effective_chat.id)
@@ -1137,7 +1239,7 @@ async def find_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await show_subscriber(update.message, rows[0][0])
         return
     buttons = [
-        [InlineKeyboardButton(f"{str(name or uid)[:34]}", callback_data=f"u:{uid}")]
+        [scoped_button(f"{str(name or uid)[:34]}", callback_data=f"u:{uid}")]
         for uid, name, _ in rows[:20]
     ]
     buttons.append([back()])
@@ -1158,7 +1260,7 @@ async def send_list_page(message, page: int, edit: bool = False):
         text += f"• {str(name or uid)[:100]} — {fmt(exp)}\n"
         buttons.append(
             [
-                InlineKeyboardButton(
+                scoped_button(
                     f"View {str(name or uid)[:34]}", callback_data=f"u:{uid}"
                 )
             ]
@@ -1167,9 +1269,9 @@ async def send_list_page(message, page: int, edit: bool = False):
         text += "No subscribers yet."
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("‹ Previous", callback_data=f"p:{page-1}"))
+        nav.append(scoped_button("‹ Previous", callback_data=f"p:{page-1}"))
     if page < pages - 1:
-        nav.append(InlineKeyboardButton("Next ›", callback_data=f"p:{page+1}"))
+        nav.append(scoped_button("Next ›", callback_data=f"p:{page+1}"))
     if nav:
         buttons.append(nav)
     buttons.append([back()])
@@ -1290,10 +1392,22 @@ class CachedIdentityBot(ExtBot):
         return user
 
 
+def second_channel_command(handler):
+    async def scoped(update, ctx):
+        if not SECOND_CHANNEL_ID:
+            return
+        scope = _channel_scope.set(SECOND_CHANNEL_ID)
+        try:
+            await handler(update, ctx)
+        finally:
+            _channel_scope.reset(scope)
+    return scoped
+
+
 def build_app() -> Application:
     app = Application.builder().bot(CachedIdentityBot(BOT_TOKEN)).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^[skrpdunxtw]:"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(?:2\|)?[skrpdunxtwc]:"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("find", find_cmd))
@@ -1303,5 +1417,13 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("revoke", revoke_cmd))
     app.add_handler(CommandHandler("pending", pending_cmd))
+    if SECOND_CHANNEL_ID:
+        for command, handler in (
+            ("stats", stats_cmd), ("find", find_cmd), ("list", list_cmd),
+            ("export", export_cmd), ("expiring", expiring_cmd), ("add", add_cmd),
+            ("revoke", revoke_cmd), ("pending", pending_cmd),
+        ):
+            app.add_handler(CommandHandler(command + "2", second_channel_command(handler)))
     app.add_error_handler(capture_processing_error)
     return app
+
