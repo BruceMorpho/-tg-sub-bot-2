@@ -432,7 +432,7 @@ async def remove_if_expired(bot, user_id):
             return False
         # Archive in the same transaction: a failed Telegram removal rolls this back.
         c.execute("""INSERT INTO recently_expired(expires_at,user_id,name)
-                     SELECT %s,%s,%s WHERE %s >= now()-interval '10 days'
+                     SELECT %s,%s,%s WHERE %s >= now()-interval '7 days'
                      ON CONFLICT(expires_at,user_id) DO NOTHING""",
                   (row[1],user_id,row[0],row[1]))
         await remove_from_channel(bot, user_id)
@@ -456,7 +456,7 @@ def backup_daily():
             "DELETE FROM subscription_backups WHERE backup_date < %s - %s",
             (day, BACKUP_DAYS - 1),
         )
-        c.execute("DELETE FROM recently_expired WHERE expires_at < now()-interval '10 days'")
+        c.execute("DELETE FROM recently_expired WHERE expires_at < now()-interval '7 days'")
         # Old confirmation records are non-sensitive expiry metadata, not subscriber data.
         c.execute(
             "DELETE FROM removal_requests WHERE created_at < now()-interval '1 day'"
@@ -489,13 +489,13 @@ def expired_users():
 
 
 def recently_expired_page(page):
-    """Read-only 10-day expiry history, scoped by the existing channel database."""
+    """Read-only 7-day expiry history, scoped by the existing channel database."""
     with db() as c:
         total = c.execute("""SELECT count(*) FROM recently_expired
-                             WHERE expires_at >= now()-interval '10 days'""").fetchone()[0]
+                             WHERE expires_at >= now()-interval '7 days'""").fetchone()[0]
         page = min(max(page,0),max(0,(total-1)//PAGE_SIZE))
         rows = c.execute("""SELECT user_id,name,expires_at FROM recently_expired
-                            WHERE expires_at >= now()-interval '10 days'
+                            WHERE expires_at >= now()-interval '7 days'
                             ORDER BY expires_at DESC,user_id
                             LIMIT %s OFFSET %s""",(PAGE_SIZE,page*PAGE_SIZE)).fetchall()
         return rows,total
@@ -1325,11 +1325,11 @@ async def send_recent_expiry_page(message,page):
     rows,total = recently_expired_page(page)
     pages = max(1,-(-total//PAGE_SIZE))
     page = min(max(page,0),pages-1)
-    text = f"🕘 Recently expired — last 10 days ({total})\nPage {page+1}/{pages}\n\n"
+    text = f"🕘 Recently expired — last 7 days ({total})\nPage {page+1}/{pages}\n\n"
     for uid,name,expiry in rows:
         text += f"• {str(name or uid)[:100]}\nID: {uid} — Expired: {fmt(expiry)}\n\n"
     if not rows:
-        text += "No recorded expirations in the last 10 days. History starts with this update."
+        text += "No recorded expirations in the last 7 days. History starts with this update."
     nav = []
     if page > 0:
         nav.append(scoped_button("‹ Previous",callback_data=f"e:{page-1}"))
