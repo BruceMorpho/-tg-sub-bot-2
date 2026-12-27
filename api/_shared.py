@@ -938,12 +938,29 @@ async def show_renewal_reminder(message, bot, uid):
     name,expiry = row
     text = renewal_text(name or str(uid),expiry,await channel_title(bot))
     controls = receipt_buttons(uid,name or str(uid),text,copy_label="Copy reminder")
-    rows = [*controls.inline_keyboard,[back()]]
+    copy_rows = list(controls.inline_keyboard[:-1])
+    profile_row = controls.inline_keyboard[-1]
+    rows = [*copy_rows, profile_row, [back()]]
     try:
         await render(message,text,InlineKeyboardMarkup(rows),True)
+        return
     except BadRequest:
-        # Telegram may reject a profile link for a user with privacy restrictions.
-        await render(message,text,InlineKeyboardMarkup([[back()]]),True)
+        # A rejected button must not discard every available control.
+        if copy_rows:
+            try:
+                await render(message,text,InlineKeyboardMarkup([profile_row,[back()]]),True)
+                return
+            except BadRequest:
+                pass
+        # Telegram may reject a numeric profile link due to privacy settings.
+        fallback_text = f"{text}\n\nSubscriber ID: {uid}\nTelegram could not open this profile or chat directly."
+        if copy_rows:
+            try:
+                await render(message,fallback_text,InlineKeyboardMarkup([*copy_rows,[back()]]),True)
+                return
+            except BadRequest:
+                pass
+        await render(message,fallback_text,InlineKeyboardMarkup([[back()]]),True)
 
 
 async def direct_remove(message, bot, uid, token, edit=False):
