@@ -139,6 +139,9 @@ def db():
                     subscription_exists BOOLEAN NOT NULL, expected_expiry TIMESTAMPTZ,
                     pending_action TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())"""
                 )
+                c.execute("""CREATE TABLE IF NOT EXISTS recently_expired (
+                    expires_at TIMESTAMPTZ NOT NULL, user_id BIGINT NOT NULL,
+                    name TEXT, PRIMARY KEY (expires_at,user_id))""")
                 c.execute("""CREATE TABLE IF NOT EXISTS subscription_backups (
                     backup_date DATE PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     payload JSONB NOT NULL)""")
@@ -422,11 +425,16 @@ async def remove_if_expired(bot, user_id):
     with db() as c, c.transaction():
         lock_user(c, user_id)
         row = c.execute(
-            "SELECT 1 FROM subscriptions WHERE user_id=%s AND expires_at<now()",
+            "SELECT name,expires_at FROM subscriptions WHERE user_id=%s AND expires_at<now()",
             (user_id,),
         ).fetchone()
         if not row:
             return False
+        # Archive in the same transaction: a failed Telegram removal rolls this back.
+        c.execute("""INSERT INTO recently_expired(expires_at,user_id,name)
+                     SELECT %s,%s,%s WHERE %s >= now()-interval '10 days'
+                     ON CONFLICT(expires_at,user_id) DO NOTHING""",
+                  (row[1],user_id,row[0],row[1]))
         await remove_from_channel(bot, user_id)
         c.execute("DELETE FROM subscriptions WHERE user_id=%s", (user_id,))
         c.execute("DELETE FROM pending_subscriptions WHERE user_id=%s", (user_id,))
@@ -448,6 +456,7 @@ def backup_daily():
             "DELETE FROM subscription_backups WHERE backup_date < %s - %s",
             (day, BACKUP_DAYS - 1),
         )
+        c.execute("DELETE FROM recently_expired WHERE expires_at < now()-interval '10 days'")
         # Old confirmation records are non-sensitive expiry metadata, not subscriber data.
         c.execute(
             "DELETE FROM removal_requests WHERE created_at < now()-interval '1 day'"
@@ -477,6 +486,19 @@ def expired_users():
     with db() as c:
         return c.execute("""SELECT user_id, name FROM subscriptions
                WHERE expires_at IS NOT NULL AND expires_at < now()""").fetchall()
+
+
+def recently_expired_page(page):
+    """Read-only 10-day expiry history, scoped by the existing channel database."""
+    with db() as c:
+        total = c.execute("""SELECT count(*) FROM recently_expired
+                             WHERE expires_at >= now()-interval '10 days'""").fetchone()[0]
+        page = min(max(page,0),max(0,(total-1)//PAGE_SIZE))
+        rows = c.execute("""SELECT user_id,name,expires_at FROM recently_expired
+                            WHERE expires_at >= now()-interval '10 days'
+                            ORDER BY expires_at DESC,user_id
+                            LIMIT %s OFFSET %s""",(PAGE_SIZE,page*PAGE_SIZE)).fetchall()
+        return rows,total
 
 
 def all_users():
@@ -734,6 +756,7 @@ def menu():
                 scoped_button("🕒 Pending approvals", callback_data="n:0"),
                 scoped_button("⏳ Expiring soon", callback_data="d:expiring"),
             ],
+            [scoped_button("🕘 Recently expired", callback_data="e:0")],
             [
                 scoped_button("➕ Add / renew", callback_data="d:add"),
                 scoped_button("🔎 Find", callback_data="d:find"),
@@ -1105,6 +1128,9 @@ async def on_button_scoped(update, ctx, data):
     if action == "p":
         await send_list_page(q.message, int(parts[1]), edit=True)
         return
+    if action == "e":
+        await send_recent_expiry_page(q.message,int(parts[1]))
+        return
     if action == "n":
         await pending_page_ui(q.message, int(parts[1]), edit=True)
         return
@@ -1293,6 +1319,23 @@ async def send_list_page(message, page: int, edit: bool = False):
         buttons.append(nav)
     buttons.append([back()])
     await render(message, text, InlineKeyboardMarkup(buttons), edit)
+
+
+async def send_recent_expiry_page(message,page):
+    rows,total = recently_expired_page(page)
+    pages = max(1,-(-total//PAGE_SIZE))
+    page = min(max(page,0),pages-1)
+    text = f"🕘 Recently expired — last 10 days ({total})\nPage {page+1}/{pages}\n\n"
+    for uid,name,expiry in rows:
+        text += f"• {str(name or uid)[:100]}\nID: {uid} — Expired: {fmt(expiry)}\n\n"
+    if not rows:
+        text += "No recorded expirations in the last 10 days. History starts with this update."
+    nav = []
+    if page > 0:
+        nav.append(scoped_button("‹ Previous",callback_data=f"e:{page-1}"))
+    if page < pages - 1:
+        nav.append(scoped_button("Next ›",callback_data=f"e:{page+1}"))
+    await render(message,text,InlineKeyboardMarkup(([nav] if nav else [])+[[back()]]),True)
 
 
 async def list_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
