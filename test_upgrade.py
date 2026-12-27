@@ -55,7 +55,7 @@ def database(tmp_path_factory):
 def clean(database):
     with bot.db() as conn:
         conn.execute(
-            "TRUNCATE subscriptions,pending_subscriptions,subscription_actions,removal_requests,subscription_backups"
+            "TRUNCATE subscriptions,pending_subscriptions,subscription_actions,removal_requests,subscription_backups,recently_expired"
         )
 
 
@@ -404,7 +404,7 @@ def two_channels(clean, monkeypatch):
     tok = bot._channel_scope.set(second)
     try:
         with bot.db() as conn:
-            conn.execute("TRUNCATE subscriptions,pending_subscriptions,subscription_actions,removal_requests,subscription_backups")
+            conn.execute("TRUNCATE subscriptions,pending_subscriptions,subscription_actions,removal_requests,subscription_backups,recently_expired")
     finally:
         bot._channel_scope.reset(tok)
     return second
@@ -484,3 +484,63 @@ def test_channel_switch_and_legacy_callback(two_channels):
     q.data="p:0"
     asyncio.run(bot.on_button(update,SimpleNamespace(bot=Mock())))
     assert "Channel 1" in msg.edit_text.call_args.args[0]
+
+
+@pytest.mark.usefixtures("clean")
+def test_recent_expiry_archives_only_successful_expiry():
+    tg=SimpleNamespace(ban_chat_member=AsyncMock(),unban_chat_member=AsyncMock())
+    failed=SimpleNamespace(ban_chat_member=AsyncMock(side_effect=RuntimeError("test failure")),unban_chat_member=AsyncMock())
+    bot.apply_plan(780,"Expired visitor","M1",bot.new_action())
+    bot.apply_plan(781,"Never expired","L",bot.new_action())
+    bot.apply_plan(782,"Removal failure","M1",bot.new_action())
+    with bot.db() as c:
+        c.execute("UPDATE subscriptions SET expires_at=now()-interval '1 day' WHERE user_id IN (780,782)")
+    assert not asyncio.run(bot.remove_if_expired(tg,781))
+    with pytest.raises(RuntimeError):
+        asyncio.run(bot.remove_if_expired(failed,782))
+    assert bot.get_row(782) is not None
+    assert bot.recently_expired_page(0)==([],0)
+    assert asyncio.run(bot.remove_if_expired(tg,780))
+    assert bot.get_row(780) is None
+    rows,total=bot.recently_expired_page(0)
+    assert total==1 and rows[0][:2]==(780,"Expired visitor")
+    assert not asyncio.run(bot.remove_if_expired(tg,780))
+    assert bot.recently_expired_page(0)[1]==1
+
+
+@pytest.mark.usefixtures("clean")
+def test_recent_expiry_filters_and_purges_only_old_history():
+    with bot.db() as c:
+        c.execute("INSERT INTO recently_expired VALUES (now()-interval '8 days',785,'Old'),(now()-interval '6 days',786,'Recent')")
+    bot.apply_plan(787,"Active visitor","L",bot.new_action())
+    rows,total=bot.recently_expired_page(0)
+    assert total==1 and rows[0][0]==786
+    bot.backup_daily()
+    with bot.db() as c:
+        assert c.execute("SELECT user_id FROM recently_expired").fetchall()==[(786,)]
+    assert bot.get_row(787)==("Active visitor",None)
+
+
+def test_recent_expiry_archive_and_ui_are_channel_scoped(two_channels):
+    uid=789
+    bot.apply_plan(uid,"First member","L",bot.new_action())
+    scope=bot._channel_scope.set(two_channels)
+    try:
+        bot.apply_plan(uid,"Second expired","M1",bot.new_action())
+        with bot.db() as c:
+            c.execute("UPDATE subscriptions SET expires_at=now()-interval '1 day' WHERE user_id=%s",(uid,))
+        tg=SimpleNamespace(ban_chat_member=AsyncMock(),unban_chat_member=AsyncMock())
+        assert asyncio.run(bot.remove_if_expired(tg,uid))
+        assert bot.recently_expired_page(0)[0][0][:2]==(uid,"Second expired")
+    finally:
+        bot._channel_scope.reset(scope)
+    assert bot.get_row(uid)==("First member",None)
+    assert bot.recently_expired_page(0)==([],0)
+    msg=SimpleNamespace(edit_text=AsyncMock())
+    q=SimpleNamespace(data="2|e:0",answer=AsyncMock(),message=msg)
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(type="private"))
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=Mock())))
+    assert "Channel 2" in msg.edit_text.call_args.args[0]
+    assert "Second expired" in msg.edit_text.call_args.args[0]
+    assert "First member" not in msg.edit_text.call_args.args[0]
+    assert msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data=="2|d:home"
