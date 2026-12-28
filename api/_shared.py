@@ -1301,7 +1301,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         # announcements; ordinary starts never enroll users in promotions.
         record_private_start(user.id, ctx.args == ["membership_updates"])
         await update.message.reply_text(
-            f"Welcome to Charon, {user.first_name or 'member'}.\n\nManage your membership with ease.",
+            member_welcome(user),
             reply_markup=member_menu(user.id),
         )
         await ensure_member_commands(ctx.bot,user.id)
@@ -1639,16 +1639,84 @@ async def stop_cmd(update,ctx):
     await update.message.reply_text("Announcements and renewal reminders are disabled. Use /subscribe or /reminders to opt in again.")
 
 
+def member_welcome(user):
+    return f"Welcome to Charon, {user.first_name or 'member'}.\n\nManage your membership with ease."
+
+
 def member_menu(uid):
-    contact = renewal_contact()
-    renew = (InlineKeyboardButton("Renew Plan",
-             url=f"https://t.me/{contact}?text={quote('I want to renew my subscription.',safe='')}")
-             if contact else InlineKeyboardButton("Renew Plan",callback_data="m:renew"))
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("My Subscription",callback_data="m:details"),
          InlineKeyboardButton("Expiry Date",callback_data="m:expiry")],
-        [InlineKeyboardButton("My Receipt",callback_data="m:receipt"),renew],
+        [InlineKeyboardButton("My Receipt",callback_data="m:receipt"),
+         InlineKeyboardButton("Renew Plan",callback_data="m:renew")],
     ])
+
+
+RENEWAL_PLANS = (("1 Month", "₹199"), ("3 Months", "₹399"),
+                 ("6 Months", "₹599"), ("Lifetime", "₹1,299"))
+
+
+def renewal_draft(channel, row, selection=None):
+    if row is None:
+        if selection is None:
+            return "Hi, I want to subscribe. Please share the available plans."
+        plan, price = selection
+        return f"Hi, I want to subscribe.\n\nChannel: {channel}\nPlan: {plan}\nPrice: {price}"
+    _, expiry, current = row
+    date = expiry.astimezone(TZ).strftime("%d %b %Y") if expiry is not None else "No expiry"
+    label = current or ("Lifetime" if expiry is None else "Not recorded")
+    text = f"Hi, I want to renew my plan.\n\nChannel: {channel}\nCurrent Plan: {label}\nExpiry: {date}"
+    if selection is not None:
+        plan, price = selection
+        text += f"\nRenew for: {plan}\nPrice: {price}"
+    return text
+
+
+def renewal_link(contact, draft):
+    return f"https://t.me/{contact}?text={quote(draft,safe='')}"
+
+
+async def renewal_options(bot,uid,selected=None):
+    # Retrieve only the private caller's own record in each configured channel.
+    # Do not redirect a dual-channel member to the wrong subscription.
+    records=[]
+    for index,cid in enumerate(CHANNEL_IDS):
+        scope=_channel_scope.set(cid)
+        try:
+            row,_=member_records(uid)
+            records.append((index,row))
+        finally:
+            _channel_scope.reset(scope)
+    existing=[entry for entry in records if entry[1] is not None]
+    available=existing or records
+    if selected is not None:
+        available=[entry for entry in available if entry[0]==selected]
+        if not available:
+            return "That channel selection is no longer available.",member_menu(uid)
+    contact=renewal_contact()
+    if not contact:
+        return "Renewal contact is unavailable. Please contact your channel admin.",member_menu(uid)
+    async def title_for(index):
+        scope=_channel_scope.set(CHANNEL_IDS[index])
+        try:
+            return await channel_title(bot)
+        except Exception:
+            return f"Channel {index+1}"
+        finally:
+            _channel_scope.reset(scope)
+    back=InlineKeyboardButton("Back",callback_data="m:back")
+    if len(available)>1:
+        options=[]
+        for index,_ in available:
+            options.append([InlineKeyboardButton(await title_for(index),callback_data=f"m:renew:{index}")])
+        return "Choose your channel.",InlineKeyboardMarkup(options+[[back]])
+    if not available:
+        return "No channels available.",member_menu(uid)
+    index,row=available[0]
+    title=await title_for(index)
+    buttons=[InlineKeyboardButton(f"{plan} · {price}",url=renewal_link(contact,renewal_draft(title,row,(plan,price))))
+             for plan,price in RENEWAL_PLANS]
+    return "Choose your renewal plan.",InlineKeyboardMarkup([buttons[:2],buttons[2:],[back]])
 
 
 async def subscription_details(bot, uid):
@@ -1755,8 +1823,14 @@ async def member_button(update,ctx):
     if data in views:
         await answer_callback(q)
         await render(q.message,await views[data](ctx.bot,uid),member_menu(uid),True)
-    elif data=="m:renew":
-        await answer_callback(q,"Renewal contact is unavailable. Please contact your channel admin.",show_alert=True)
+    elif data=="m:renew" or re.fullmatch(r"m:renew:[0-9]+",data):
+        await answer_callback(q)
+        selected=None if data=="m:renew" else int(data.rsplit(":",1)[1])
+        text,markup=await renewal_options(ctx.bot,uid,selected)
+        await render(q.message,text,markup,True)
+    elif data=="m:back":
+        await answer_callback(q)
+        await render(q.message,member_welcome(update.effective_user),member_menu(uid),True)
     elif re.fullmatch(r"m:(announcements|reminders):(on|off)",data):
         # Old inline buttons may still be visible. OFF remains a valid opt-out;
         # ON requires the new explicit command to avoid ambiguous stale taps.
@@ -2103,7 +2177,7 @@ async def send_due_renewal(bot,uid,expiry,channel,contact):
             text = renewal_text(name,expiry,channel)
             text = text.replace(f"Expiry: {fmt(expiry)}", f"Plan: {plan or 'Timed'}\nExpiry: {fmt(expiry)}",1)
             markup = InlineKeyboardMarkup([[InlineKeyboardButton("Contact Admin",
-                        url=f"https://t.me/{contact}?text={quote('I want to renew my subscription.',safe='')}")]]) if contact else None
+                        url=renewal_link(contact,renewal_draft(channel,(name,expiry,plan))))]]) if contact else None
             try:
                 await asyncio.wait_for(bot.send_message(uid,text,reply_markup=markup),timeout=4)
             except (Forbidden,BadRequest) as exc:
