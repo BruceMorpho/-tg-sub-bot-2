@@ -328,10 +328,12 @@ def test_receipt_prepares_dates_without_sending_or_marking(monkeypatch):
     assert outcome=="ready"
     assert all(x in text for x in ("Example channel", "Activated:", "Start:", "Expiry:"))
     buttons=[b for row in bot.receipt_buttons(301,name,text).inline_keyboard for b in row]
-    # Full text now exceeds Telegram's CopyTextButton maximum; standalone
-    # receipt text is still manually copyable, with profile link retained.
+    # The full receipt stays selectable; the compact copy retains all fields and the official link.
     assert "https://t.me/CharonTestBot" in text and "Thank you for subscribing!" in text
-    assert all(len(text)<=256 for b in buttons if "copy_text" in b.to_dict())
+    copied=[b.to_dict()["copy_text"]["text"] for b in buttons if "copy_text" in b.to_dict()]
+    assert len(copied)==1 and len(copied[0])<=256
+    assert any(b.text=="Copy compact receipt" for b in buttons)
+    assert all(x in copied[0] for x in ("Example channel","Activated:","Start:","Expiry:","CharonTestBot?start=membership_updates","occasional announcements"))
     assert any(b.url and b.url.startswith("https://t.me/member?text=") for b in buttons)
     assert asyncio.run(bot.prepare_receipt(tg,301,action))[0]=="ready"
     tg.send_message.assert_not_awaited()
@@ -352,10 +354,12 @@ def test_receipt_with_no_username_and_previously_marked_sent(monkeypatch):
     outcome,text,name=asyncio.run(bot.prepare_receipt(tg,302,action))
     assert outcome=="ready" and "Lifetime" in text
     buttons=[b for row in bot.receipt_buttons(302,name,text).inline_keyboard for b in row]
-    # Full text now exceeds Telegram's CopyTextButton maximum; standalone
-    # receipt text is still manually copyable, with profile link retained.
+    # The full receipt stays selectable; the compact copy retains all fields and the official link.
     assert "https://t.me/CharonTestBot" in text and "Thank you for subscribing!" in text
-    assert all(len(text)<=256 for b in buttons if "copy_text" in b.to_dict())
+    copied=[b.to_dict()["copy_text"]["text"] for b in buttons if "copy_text" in b.to_dict()]
+    assert len(copied)==1 and len(copied[0])<=256
+    assert any(b.text=="Copy compact receipt" for b in buttons)
+    assert all(x in copied[0] for x in ("Example channel","Activated:","Start:","Expiry:","CharonTestBot?start=membership_updates","occasional announcements"))
     assert any(b.url=="tg://user?id=302" and b.text=="Open user profile" for b in buttons)
     tg.send_message.assert_not_awaited()
 
@@ -904,3 +908,87 @@ def test_renewal_callback_and_back_private_guard(monkeypatch):
     update.effective_chat.type="group"
     asyncio.run(bot.member_button(update,ctx))
     assert bot.renewal_options.await_count==1
+
+
+def test_receipt_copy_limit_name_and_link_preservation():
+    now=datetime(2026,12,28,0,30,tzinfo=timezone.utc)
+    receipt=bot.detailed_receipt("Example channel","1 month",now,now,now+timedelta(days=31),"Example (@example)","CharonTestBot")
+    compact=bot.compact_receipt(receipt)
+    assert compact and len(compact)<=256
+    assert "Name: @example" in compact and "Plan: 1 month" in compact
+    assert "Activated: 2026-12-28 06:00 IST" in compact and "Expiry: 2027-01-28 06:00" in compact
+    assert "Start bot:" in compact and "https://t.me/CharonTestBot?start=membership_updates" in compact
+    rows=bot.receipt_buttons(301,"Member",receipt).inline_keyboard
+    assert rows[0][0].text=="Copy compact receipt"
+    assert rows[0][0].to_dict()["copy_text"]["text"]==compact
+    exact=bot.receipt_buttons(301,"Member","X"*256).inline_keyboard
+    assert exact[0][0].text=="Copy receipt" and exact[0][0].to_dict()["copy_text"]["text"]=="X"*256
+    impossible=bot.detailed_receipt("A"*200,"1 month",now,now,now,"B"*50,"CharonTestBot")
+    assert bot.compact_receipt(impossible) is None
+    assert len(bot.receipt_buttons(301,"Member",impossible).inline_keyboard)==1
+
+
+def test_receipt_privacy_fallback_retains_compact_copy(monkeypatch):
+    from telegram.error import BadRequest
+    now=datetime(2026,12,28,0,30,tzinfo=timezone.utc)
+    receipt=bot.detailed_receipt("Example channel","1 month",now,now,now+timedelta(days=31),"Example","CharonTestBot")
+    monkeypatch.setattr(bot,"prepare_receipt",AsyncMock(return_value=("ready",receipt,"Example")))
+    reply=AsyncMock(side_effect=[None,BadRequest("BUTTON_USER_PRIVACY_RESTRICTED"),None])
+    q=SimpleNamespace(data="t:301:abc",answer=AsyncMock(),message=SimpleNamespace(reply_text=reply))
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(id=42,type="private"))
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=SimpleNamespace())))
+    assert reply.await_count==3 and reply.await_args.args[0]==receipt
+    assert reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text=="Copy compact receipt"
+
+
+def test_bot_users_scope_pagination_and_preservation(two_channels):
+    uid=10000
+    for offset in range(bot.PAGE_SIZE+2):
+        bot.record_private_start(uid+offset)
+    bot.record_private_start(42) # accidental admin entry does not count
+    bot.apply_plan(uid,"Private member (@private_member)","M1",bot.new_action())
+    bot.apply_plan(9000,"Channel-only member","M1",bot.new_action())
+    bot.set_member_preference(uid,"announcements",True)
+    bot.block_private_user(uid+1)
+    marker=bot._channel_scope.set(two_channels)
+    try:
+        bot.apply_plan(uid,"Private member secondary","L",bot.new_action())
+        bot.apply_plan(uid+1,"Second only","M3",bot.new_action())
+        bot.apply_plan(9001,"Secondary join only","M6",bot.new_action())
+    finally:
+        bot._channel_scope.reset(marker)
+    with bot.primary_db() as c:
+        before=c.execute("SELECT * FROM public.bot_private_users ORDER BY user_id").fetchall()
+    counts,page,rows,records=bot.bot_users_page(0)
+    assert counts==(bot.PAGE_SIZE+2,1,1,bot.PAGE_SIZE+1)
+    assert page==0 and len(rows)==bot.PAGE_SIZE
+    assert records[0][uid][1]=="Private member (@private_member)" and records[1][uid][2] is None
+    assert all(r[0]>=uid for r in rows)
+    message=SimpleNamespace(edit_text=AsyncMock())
+    q=SimpleNamespace(data="2|d:botusers:0",answer=AsyncMock(),message=message)
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(id=42,type="private"))
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=SimpleNamespace())))
+    text=message.edit_text.await_args.args[0]
+    assert "Bot Users (10)" in text and "Channel 1: Active" in text and "Channel 2: Lifetime" in text
+    assert "Channel-only member" not in text and "Secondary join only" not in text
+    buttons=message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
+    assert buttons[0][0].callback_data=="2|d:botusers:1" and buttons[-1][0].callback_data=="2|d:home"
+    q.data="2|d:botusers:1"
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=SimpleNamespace())))
+    assert "Page 2/2" in message.edit_text.await_args.args[0]
+    assert "Previous" in [b.text for row in message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+    with bot.primary_db() as c:
+        assert c.execute("SELECT * FROM public.bot_private_users ORDER BY user_id").fetchall()==before
+    assert bot.get_row(9000)[0]=="Channel-only member"
+    assert bot.active_channel()==bot.CHANNEL_ID
+
+
+def test_bot_users_admin_guard(monkeypatch):
+    assert any(b.text=="👤 Bot Users" for row in bot.menu().inline_keyboard for b in row)
+    page=AsyncMock()
+    monkeypatch.setattr(bot,"send_bot_users_page",page)
+    q=SimpleNamespace(data="d:botusers:0",answer=AsyncMock())
+    for uid,chat in [(999,"private"),(42,"group")]:
+        update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=uid),effective_chat=SimpleNamespace(id=uid,type=chat))
+        asyncio.run(bot.on_button(update,SimpleNamespace()))
+    page.assert_not_awaited()
