@@ -55,8 +55,9 @@ def database(tmp_path_factory):
 def clean(database):
     with bot.db() as conn:
         conn.execute(
-            "TRUNCATE subscriptions,pending_subscriptions,subscription_actions,removal_requests,subscription_backups,recently_expired"
+            "TRUNCATE subscriptions,pending_subscriptions,subscription_actions,removal_requests,subscription_backups,recently_expired,renewal_notice_attempts"
         )
+        conn.execute("TRUNCATE public.broadcast_recipients,public.broadcast_jobs,public.bot_private_users,public.bot_member_settings")
 
 
 def test_admin_menu_and_private_chat_guard():
@@ -321,12 +322,15 @@ def test_receipt_prepares_dates_without_sending_or_marking(monkeypatch):
     monkeypatch.setattr(bot,"_channel_title",None)
     action=bot.new_action()
     bot.apply_plan(301,"Member (@member)", "M1", action)
-    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
+    tg=SimpleNamespace(username="CharonTestBot",get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
     outcome,text,name=asyncio.run(bot.prepare_receipt(tg,301,action))
     assert outcome=="ready"
     assert all(x in text for x in ("Example channel", "Activated:", "Start:", "Expiry:"))
     buttons=[b for row in bot.receipt_buttons(301,name,text).inline_keyboard for b in row]
-    assert any("copy_text" in b.to_dict() for b in buttons)
+    # Full text now exceeds Telegram's CopyTextButton maximum; standalone
+    # receipt text is still manually copyable, with profile link retained.
+    assert "https://t.me/CharonTestBot" in text and "Thank you for subscribing!" in text
+    assert all(len(text)<=256 for b in buttons if "copy_text" in b.to_dict())
     assert any(b.url and b.url.startswith("https://t.me/member?text=") for b in buttons)
     assert asyncio.run(bot.prepare_receipt(tg,301,action))[0]=="ready"
     tg.send_message.assert_not_awaited()
@@ -343,11 +347,14 @@ def test_receipt_with_no_username_and_previously_marked_sent(monkeypatch):
     bot.apply_plan(302,"Unknown member","L",action)
     with bot.db() as c:
         c.execute("UPDATE subscription_actions SET receipt_sent_at=now() WHERE action_id=%s",(action,))
-    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
+    tg=SimpleNamespace(username="CharonTestBot",get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
     outcome,text,name=asyncio.run(bot.prepare_receipt(tg,302,action))
     assert outcome=="ready" and "Lifetime" in text
     buttons=[b for row in bot.receipt_buttons(302,name,text).inline_keyboard for b in row]
-    assert any("copy_text" in b.to_dict() for b in buttons)
+    # Full text now exceeds Telegram's CopyTextButton maximum; standalone
+    # receipt text is still manually copyable, with profile link retained.
+    assert "https://t.me/CharonTestBot" in text and "Thank you for subscribing!" in text
+    assert all(len(text)<=256 for b in buttons if "copy_text" in b.to_dict())
     assert any(b.url=="tg://user?id=302" and b.text=="Open user profile" for b in buttons)
     tg.send_message.assert_not_awaited()
 
@@ -404,7 +411,7 @@ def two_channels(clean, monkeypatch):
     tok = bot._channel_scope.set(second)
     try:
         with bot.db() as conn:
-            conn.execute("TRUNCATE subscriptions,pending_subscriptions,subscription_actions,removal_requests,subscription_backups,recently_expired")
+            conn.execute("TRUNCATE subscriptions,pending_subscriptions,subscription_actions,removal_requests,subscription_backups,recently_expired,renewal_notice_attempts")
     finally:
         bot._channel_scope.reset(tok)
     return second
@@ -468,6 +475,7 @@ def test_cron_visits_both_channels(two_channels,monkeypatch):
         visited.append(bot.active_channel())
         return {"removed":1,"failed":0,"pending":0}
     monkeypatch.setattr(cron,"run_channel",fake)
+    monkeypatch.setattr(cron,"run_member_notices",AsyncMock())
     assert asyncio.run(cron.run()) == {"removed":2,"failed":0,"pending":0}
     assert visited == [bot.CHANNEL_ID,two_channels]
     assert bot.active_channel() == bot.CHANNEL_ID
@@ -544,3 +552,189 @@ def test_recent_expiry_archive_and_ui_are_channel_scoped(two_channels):
     assert "Second expired" in msg.edit_text.call_args.args[0]
     assert "First member" not in msg.edit_text.call_args.args[0]
     assert msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data=="2|d:home"
+
+
+
+# Member/broadcast regression tests use the same disposable database and fake
+# Telegram calls; never contact the production bot.
+@pytest.mark.usefixtures("clean")
+def test_private_opt_in_does_not_import_join_records_or_send_before_confirm():
+    bot.apply_plan(700,"Channel join only","L",bot.new_action())
+    bot.record_private_start(701)
+    bot.record_private_start(702)
+    bot.record_private_start(703)
+    bot.record_private_start(42)
+    assert bot.set_member_preference(701,"announcements",True)
+    assert bot.set_member_preference(703,"reminders",True)
+    bot.set_member_preference(42,"announcements",True)
+    token = bot.create_broadcast(42,111,10)
+    assert bot.create_broadcast(42,111,11)==token
+    assert bot.broadcast_report(42,token)[2]=={"pending":1}
+    assert bot.broadcast_report(99,token) is None
+    tg=SimpleNamespace(copy_message=AsyncMock())
+    asyncio.run(bot.deliver_broadcast(tg,42,token,"continue"))
+    tg.copy_message.assert_not_awaited()
+    asyncio.run(bot.deliver_broadcast(tg,42,token,"send"))
+    assert tg.copy_message.await_count==1
+    assert tg.copy_message.call_args.kwargs["chat_id"]==701
+    asyncio.run(bot.deliver_broadcast(tg,42,token,"send"))
+    asyncio.run(bot.deliver_broadcast(tg,42,token,"retry"))
+    assert tg.copy_message.await_count==1
+    assert bot.broadcast_report(42,token)[2]=={"sent":1}
+    assert bot.get_row(700) is not None
+
+
+@pytest.mark.usefixtures("clean")
+def test_broadcast_report_blocked_retry_and_uncertain(monkeypatch):
+    from telegram.error import Forbidden,BadRequest,TimedOut
+    for uid in range(801,806):
+        bot.record_private_start(uid)
+        bot.set_member_preference(uid,"announcements",True)
+    token=bot.create_broadcast(42,112,20)
+    bot.set_member_preference(805,"announcements",False)
+    async def fake_copy(**kw):
+        uid=kw["chat_id"]
+        if uid==802:
+            raise Forbidden("Forbidden: bot was blocked by the user")
+        if uid==803:
+            raise BadRequest("Bad Request: test")
+        if uid==804:
+            raise TimedOut()
+    tg=SimpleNamespace(copy_message=AsyncMock(side_effect=fake_copy))
+    asyncio.run(bot.deliver_broadcast(tg,42,token,"send"))
+    report=bot.broadcast_report(42,token)[2]
+    assert report=={"sent":1,"blocked":1,"failed":1,"uncertain":1,"skipped":1}
+    assert bot.member_preferences(802) is None
+    text,_=bot.report_ui(42,token)
+    assert "Successful: 1" in text and "Blocked: 1" in text and "Failed: 2" in text
+    tg.copy_message=AsyncMock()
+    asyncio.run(bot.deliver_broadcast(tg,42,token,"retry"))
+    assert [x.kwargs["chat_id"] for x in tg.copy_message.await_args_list]==[803]
+    assert bot.broadcast_report(42,token)[2]["sent"]==2
+
+
+@pytest.mark.usefixtures("clean")
+def test_broadcast_lease_cancel_and_resumption():
+    for uid in (811,812):
+        bot.record_private_start(uid)
+        bot.set_member_preference(uid,"announcements",True)
+    cancelled=bot.create_broadcast(42,113,21)
+    bot.cancel_broadcast(42,cancelled)
+    assert bot.acquire_broadcast(42,cancelled,"send") is None
+    token=bot.create_broadcast(42,114,22)
+    first=bot.acquire_broadcast(42,token,"send")
+    assert first and bot.acquire_broadcast(42,token,"continue") is None
+    attempted=bot.claim_recipient(token,first[0])
+    with bot.primary_db() as c:
+        c.execute("UPDATE public.broadcast_jobs SET lease_until=now()-interval '1 minute' WHERE job_id=%s",(token,))
+    tg=SimpleNamespace(copy_message=AsyncMock())
+    asyncio.run(bot.deliver_broadcast(tg,42,token,"continue"))
+    assert tg.copy_message.await_count==1
+    assert tg.copy_message.call_args.kwargs["chat_id"]!=attempted
+    assert bot.broadcast_report(42,token)[2]=={"sent":1,"uncertain":1}
+
+
+def test_member_and_broadcast_callback_guards(monkeypatch):
+    q=SimpleNamespace(data="b:send:fake",answer=AsyncMock())
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=999),
+                           effective_chat=SimpleNamespace(id=999,type="private"))
+    tg=SimpleNamespace(copy_message=AsyncMock())
+    asyncio.run(bot.broadcast_button(update,SimpleNamespace(bot=tg)))
+    tg.copy_message.assert_not_awaited()
+    q.data="m:details"
+    update.effective_chat.type="group"
+    asyncio.run(bot.member_button(update,SimpleNamespace(bot=tg)))
+    assert q.answer.await_count==2
+
+
+def test_broadcast_command_is_admin_only_and_requires_reply():
+    reply=AsyncMock()
+    update=SimpleNamespace(effective_user=SimpleNamespace(id=43),effective_chat=SimpleNamespace(type="private"),message=SimpleNamespace(reply_text=reply),update_id=1)
+    tg=SimpleNamespace(copy_message=AsyncMock())
+    asyncio.run(bot.broadcast_cmd(update,SimpleNamespace(bot=tg)))
+    reply.assert_not_awaited()
+    tg.copy_message.assert_not_awaited()
+
+
+def test_receipt_has_dynamic_bot_link_and_member_name():
+    now=datetime.now(timezone.utc)
+    receipt=bot.detailed_receipt("Sample", "1 month",now,now,now+timedelta(days=30),"Member (@sample)","SampleBot")
+    assert receipt.startswith("Subscription Receipt🧾")
+    assert "Name: @sample" in receipt and "https://t.me/SampleBot" in receipt
+    assert "Thank you for subscribing!" in receipt
+
+
+@pytest.mark.usefixtures("clean")
+def test_renewals_opt_in_calendar_day_and_duplicate_suppression(monkeypatch):
+    for uid in (820,821,822,823,824):
+        bot.record_private_start(uid)
+        bot.set_member_preference(uid,"reminders", uid !=821)
+        bot.apply_plan(uid,"Member","L" if uid==822 else "M1",bot.new_action())
+    with bot.db() as c:
+        c.execute("UPDATE subscriptions SET expires_at=now()+interval '3 days' WHERE user_id IN (820,821,823)")
+        c.execute("UPDATE subscriptions SET expires_at=now()+interval '2 days' WHERE user_id=824")
+    assert {x[0] for x in bot.eligible_renewals()}=={820,823}
+    tg=SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(title="First")),
+                       get_chat_member=AsyncMock(side_effect=lambda c,u: SimpleNamespace(status="left" if u==823 else "member")),
+                       send_message=AsyncMock())
+    monkeypatch.setattr(bot,"_channel_title",None)
+    monkeypatch.setenv("RENEWAL_CONTACT_USERNAME","TestAdminExample")
+    assert asyncio.run(bot.send_due_renewals(tg))==1
+    assert tg.send_message.await_count==1
+    args=tg.send_message.call_args
+    assert args.args[0]==820 and "Plan:" in args.args[1] and "Expiry:" in args.args[1]
+    url=args.kwargs["reply_markup"].inline_keyboard[0][0].url
+    assert url=="https://t.me/TestAdminExample?text=I%20want%20to%20renew%20my%20subscription."
+    assert asyncio.run(bot.send_due_renewals(tg))==0
+    assert tg.send_message.await_count==1
+
+
+def test_member_details_reads_only_caller_in_each_scope(monkeypatch):
+    called=[]
+    second=-1003333333333
+    monkeypatch.setattr(bot,"CHANNEL_IDS",(bot.CHANNEL_ID,second))
+    def records(uid):
+        called.append((bot.active_channel(),uid))
+        return (("Member",None,"Lifetime"),None)
+    monkeypatch.setattr(bot,"member_records",records)
+    monkeypatch.setattr(bot,"channel_title",AsyncMock(return_value="Test channel"))
+    text=asyncio.run(bot.subscription_details(SimpleNamespace(),1001))
+    assert called==[(bot.CHANNEL_ID,1001),(second,1001)]
+    assert text.count("Unlimited")==2
+    assert bot.active_channel()==bot.CHANNEL_ID
+
+
+def test_member_upgrade_preserves_existing_records_and_both_channels(two_channels):
+    # Both scopes contain existing subscriber data before initializing new
+    # tables; repeat the additive bootstrap and exercise the new paths.
+    scopes=bot.CHANNEL_IDS
+    def snapshot():
+        result={}
+        for cid in scopes:
+            marker=bot._channel_scope.set(cid)
+            try:
+                with bot.db() as c:
+                    result[cid]=c.execute("SELECT user_id,name,expires_at,plan_label FROM subscriptions ORDER BY user_id").fetchall()
+            finally:
+                bot._channel_scope.reset(marker)
+        return result
+    bot.apply_plan(9991,"Existing primary","M3",bot.new_action())
+    marker=bot._channel_scope.set(two_channels)
+    try:
+        bot.apply_plan(9991,"Existing secondary","L",bot.new_action())
+        bot.apply_plan(9992,"Existing second member","M1",bot.new_action())
+    finally:
+        bot._channel_scope.reset(marker)
+    before=snapshot()
+    assert [len(before[c]) for c in scopes]==[1,2]
+    bot._ready=False
+    bot._extra_ready.discard(two_channels)
+    assert snapshot()==before
+    bot.record_private_start(9991)
+    bot.set_member_preference(9991,"announcements",True)
+    token=bot.create_broadcast(42,115,23)
+    tg=SimpleNamespace(copy_message=AsyncMock())
+    asyncio.run(bot.deliver_broadcast(tg,42,token,"send"))
+    assert tg.copy_message.await_count==1
+    assert bot.CHANNEL_IDS==scopes
+    assert snapshot()==before
