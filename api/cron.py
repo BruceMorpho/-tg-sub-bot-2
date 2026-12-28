@@ -14,6 +14,7 @@ try:
         expiring_soon,
         send_expiry_alerts,
         send_pending_reminder,
+        send_due_renewals,
         backup_daily,
         report_failure,
     )
@@ -26,6 +27,7 @@ except ImportError:
         expiring_soon,
         send_expiry_alerts,
         send_pending_reminder,
+        send_due_renewals,
         backup_daily,
         report_failure,
     )
@@ -76,18 +78,34 @@ async def run_channel():
 
 
 
+async def run_member_notices():
+    async with Bot(BOT_TOKEN) as bot:
+        await send_due_renewals(bot)
+
+
 async def run():
     totals = {"removed": 0, "failed": 0, "pending": 0}
     errors = []
+    checked = []
     for cid in CHANNEL_IDS:
         scope = _channel_scope.set(cid)
         try:
             part = await run_channel()
+            checked.append(cid)
             for key in totals:
                 totals[key] += part[key]
         except Exception as exc:
             await report_failure(f"Daily subscription check (channel {cid})", exc)
             errors.append(exc)
+        finally:
+            _channel_scope.reset(scope)
+    # Finish the existing expiry/removal checks for both channels first.
+    for cid in checked:
+        scope = _channel_scope.set(cid)
+        try:
+            await asyncio.wait_for(run_member_notices(), timeout=65)
+        except Exception as exc:
+            await report_failure("Member renewal notices", exc)
         finally:
             _channel_scope.reset(scope)
     if errors:
@@ -118,4 +136,5 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(result).encode())
+
 

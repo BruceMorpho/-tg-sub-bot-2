@@ -9,13 +9,14 @@ import secrets
 import json
 import time
 from datetime import datetime, timezone
+from math import ceil
 from contextvars import ContextVar
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import psycopg
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User, BotCommand, BotCommandScopeChat, BotCommandScopeDefault
-from telegram.error import BadRequest, Forbidden
+from telegram.error import BadRequest, Forbidden, RetryAfter, NetworkError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -139,6 +140,28 @@ def db():
                     subscription_exists BOOLEAN NOT NULL, expected_expiry TIMESTAMPTZ,
                     pending_action TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())"""
                 )
+                c.execute("""CREATE TABLE IF NOT EXISTS renewal_notice_attempts (
+                    user_id BIGINT, expires_at TIMESTAMPTZ, result TEXT NOT NULL,
+                    attempted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (user_id, expires_at))""")
+                if not extra:
+                    c.execute("""CREATE TABLE IF NOT EXISTS public.bot_private_users (
+                        user_id BIGINT PRIMARY KEY, started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        announcements BOOLEAN NOT NULL DEFAULT false,
+                        reminders BOOLEAN NOT NULL DEFAULT false,
+                        blocked BOOLEAN NOT NULL DEFAULT false)""")
+                    c.execute("""CREATE TABLE IF NOT EXISTS public.bot_member_settings (
+                        key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
+                    c.execute("""CREATE TABLE IF NOT EXISTS public.broadcast_jobs (
+                        job_id TEXT PRIMARY KEY, admin_id BIGINT NOT NULL,
+                        update_id BIGINT NOT NULL UNIQUE, source_message BIGINT NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'draft',
+                        lease TEXT, lease_until TIMESTAMPTZ,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+                    c.execute("""CREATE TABLE IF NOT EXISTS public.broadcast_recipients (
+                        job_id TEXT NOT NULL REFERENCES public.broadcast_jobs(job_id),
+                        user_id BIGINT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+                        PRIMARY KEY(job_id,user_id))""")
                 c.execute("""CREATE TABLE IF NOT EXISTS recently_expired (
                     expires_at TIMESTAMPTZ NOT NULL, user_id BIGINT NOT NULL,
                     name TEXT, PRIMARY KEY (expires_at,user_id))""")
@@ -611,12 +634,14 @@ def receipt_text(name, exp) -> str:
         return f"Hi {plain_name(name)}, your subscription is active. Expiry: {date}. Thank you!"
 
 
-def detailed_receipt(channel, plan, assigned, start, expiry, name):
+def detailed_receipt(channel, plan, assigned, start, expiry, name, bot_username):
     uname = username_of(name)
     display_name = f"@{uname}" if uname else " ".join(plain_name(name).split())
-    return (f"🧾 Subscription Receipt\n\nChannel: {channel}\nName: {display_name}\nPlan: {plan}\n"
+    return (f"Subscription Receipt🧾\n\nChannel: {channel}\nName: {display_name}\nPlan: {plan}\n"
             f"Activated: {fmt(assigned)} ({TZ.key})\nStart: {fmt(start)}\n"
-            f"Expiry: {fmt(expiry)}\n\nThank you!")
+            f"Expiry: {fmt(expiry)}\n\n"
+            "Please start our official bot to stay updated about your membership and renewals.\n"
+            f"👉 https://t.me/{bot_username}\n\nThank you for subscribing!")
 
 
 _channel_title = None
@@ -662,7 +687,11 @@ async def prepare_receipt(bot, uid, token):
         if not current or current[1] != expiry:
             return "changed", None, None
         name = current[0] or str(uid)
-        return "ready", detailed_receipt(title,plan,assigned,start,expiry,name), name
+        # PTB initializes the bot identity via getMe before handling updates.
+        username = bot.username
+        if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_]+", username):
+            raise RuntimeError("Bot username unavailable")
+        return "ready", detailed_receipt(title,plan,assigned,start,expiry,name,username), name
 
 
 def chat_button(label: str, uid: int, name, text: str) -> InlineKeyboardButton:
@@ -756,7 +785,8 @@ def menu():
                 scoped_button("🕒 Pending approvals", callback_data="n:0"),
                 scoped_button("⏳ Expiring soon", callback_data="d:expiring"),
             ],
-            [scoped_button("🕘 Recently expired", callback_data="e:0")],
+            [scoped_button("🕘 Recently expired", callback_data="e:0"),
+             InlineKeyboardButton("📢 Broadcast", callback_data="b:help")],
             [
                 scoped_button("➕ Add / renew", callback_data="d:add"),
                 scoped_button("🔎 Find", callback_data="d:find"),
@@ -1138,11 +1168,13 @@ async def on_button_scoped(update, ctx, data):
     if action == "t":
         result, receipt, name = await prepare_receipt(ctx.bot, uid, ":".join(parts[2:]))
         if result == "ready":
-            text = "Receipt ready. Send it from your own Telegram account.\n\n" + receipt
+            # Full receipt stays selectable/copyable even when longer than the
+            # Telegram CopyTextButton's 256-character limit.
+            await q.message.reply_text("Receipt ready. Copy the next message and send it from your own Telegram account.")
             try:
-                await q.message.reply_text(text,reply_markup=receipt_buttons(uid,name,receipt))
+                await q.message.reply_text(receipt,reply_markup=receipt_buttons(uid,name,receipt))
             except BadRequest:
-                await q.message.reply_text(text)
+                await q.message.reply_text(receipt)
         else:
             await q.message.reply_text("This receipt is no longer available. Open the current subscription first.")
         return
@@ -1231,6 +1263,8 @@ ADMIN_COMMANDS = [
     BotCommand("add","Add or renew a subscription"),
     BotCommand("revoke","Remove a subscriber now"),
     BotCommand("export","Export subscriber records"),
+    BotCommand("broadcast","Reply to a message to broadcast"),
+    BotCommand("setrenewalcontact","Set renewal contact username"),
 ]
 _command_menu_cache = {}
 
@@ -1241,7 +1275,7 @@ async def ensure_command_menu(bot, admin_id):
         return
     try:
         await asyncio.gather(
-            bot.set_my_commands(ADMIN_COMMANDS + ([BotCommand(c.command + "2", c.description + " (Channel 2)") for c in ADMIN_COMMANDS if c.command != "start"] if SECOND_CHANNEL_ID else []),scope=BotCommandScopeChat(admin_id)),
+            bot.set_my_commands(ADMIN_COMMANDS + ([BotCommand(c.command + "2", c.description + " (Channel 2)") for c in ADMIN_COMMANDS if c.command not in ("start","broadcast","setrenewalcontact")] if SECOND_CHANNEL_ID else []),scope=BotCommandScopeChat(admin_id)),
             bot.set_my_commands([BotCommand("start","Start the bot")],scope=BotCommandScopeDefault()),
         )
         _command_menu_cache[admin_id] = now
@@ -1258,8 +1292,12 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             reply_markup=menu(),
         )
         await ensure_command_menu(ctx.bot, update.effective_chat.id)
-    else:
-        await update.message.reply_text("This bot manages channel subscriptions.")
+    elif update.effective_chat and update.effective_chat.type == "private" and update.effective_user:
+        record_private_start(update.effective_user.id)
+        await update.message.reply_text(
+            "Welcome! View your subscription. Enable expiry reminders to get a notice 3 days before expiry, or enable optional announcements.",
+            reply_markup=member_menu(update.effective_user.id),
+        )
 
 
 async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1468,6 +1506,10 @@ def build_app() -> Application:
     app = Application.builder().bot(CachedIdentityBot(BOT_TOKEN)).updater(None).build()
     app.add_handler(ChatMemberHandler(on_join, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(?:2\|)?[skrpdunxtwc]:"))
+    app.add_handler(CallbackQueryHandler(member_button, pattern=r"^m:"))
+    app.add_handler(CallbackQueryHandler(broadcast_button, pattern=r"^b:"))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd))
+    app.add_handler(CommandHandler("setrenewalcontact", set_renewal_contact_cmd))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("find", find_cmd))
@@ -1487,3 +1529,469 @@ def build_app() -> Application:
     app.add_error_handler(capture_processing_error)
     return app
 
+
+
+# ------------------------------------------------------ member self-service
+# These tables are bot-wide, not per-channel subscription records.
+def primary_db():
+    scope = _channel_scope.set(CHANNEL_ID)
+    try:
+        return db()
+    finally:
+        _channel_scope.reset(scope)
+
+
+def record_private_start(uid):
+    with primary_db() as c:
+        c.execute("""INSERT INTO public.bot_private_users(user_id) VALUES (%s)
+                     ON CONFLICT(user_id) DO UPDATE SET blocked=false""", (uid,))
+
+
+def member_preferences(uid):
+    with primary_db() as c:
+        return c.execute("""SELECT announcements,reminders FROM public.bot_private_users
+                             WHERE user_id=%s AND NOT blocked""", (uid,)).fetchone()
+
+
+def set_member_preference(uid, key, enabled):
+    # Fixed identifiers only; use the caller ID from a private Telegram update.
+    if key not in ("announcements", "reminders"):
+        raise ValueError("Unknown preference")
+    with primary_db() as c:
+        return bool(c.execute(f"""UPDATE public.bot_private_users SET {key}=%s
+                     WHERE user_id=%s AND NOT blocked RETURNING user_id""", (enabled, uid)).fetchone())
+
+
+def block_private_user(uid):
+    with primary_db() as c:
+        c.execute("""UPDATE public.bot_private_users SET blocked=true,announcements=false,reminders=false
+                     WHERE user_id=%s""", (uid,))
+
+
+def member_menu(uid):
+    announcements, reminders = member_preferences(uid) or (False, False)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 My Subscription Details", callback_data="m:details")],
+        [InlineKeyboardButton("📢 Announcements: " + ("ON" if announcements else "OFF"),
+                              callback_data="m:announcements:" + ("off" if announcements else "on"))],
+        [InlineKeyboardButton("🔔 Expiry reminders: " + ("ON" if reminders else "OFF"),
+                              callback_data="m:reminders:" + ("off" if reminders else "on"))],
+    ])
+
+
+async def subscription_details(bot, uid):
+    lines = ["📋 My Subscription Details"]
+    for cid in CHANNEL_IDS:
+        scope = _channel_scope.set(cid)
+        try:
+            row, pending = member_records(uid)
+            title = await channel_title(bot)
+            if row:
+                name, expiry, plan = row
+                now = datetime.now(timezone.utc)
+                status = "Lifetime" if expiry is None else ("Active" if expiry >= now else "Expired")
+                days = "Unlimited" if expiry is None else str(max(0, ceil((expiry-now).total_seconds()/86400)))
+                detail = (f"Plan: {plan or ('Lifetime' if expiry is None else 'Timed')}\n"
+                          f"Status: {status}\nExpiry: {fmt(expiry)}\nDays remaining: {days}")
+            elif pending:
+                detail = "Status: Pending approval"
+            else:
+                detail = "No subscription recorded."
+            lines.append(f"{title}\n{detail}")
+        finally:
+            _channel_scope.reset(scope)
+    return "\n\n".join(lines)
+
+
+async def member_button(update, ctx):
+    q = update.callback_query
+    user, chat = update.effective_user, update.effective_chat
+    if not user or not chat or chat.type != "private" or chat.id != user.id:
+        await answer_callback(q, "Not allowed", show_alert=True)
+        return
+    uid = user.id
+    if member_preferences(uid) is None:
+        await answer_callback(q, "Please use /start first.", show_alert=True)
+        return
+    parts = q.data.split(":")
+    if len(parts) == 2 and parts[1] == "details":
+        await answer_callback(q)
+        await render(q.message, await subscription_details(ctx.bot, uid), member_menu(uid), True)
+    elif len(parts) == 3 and parts[1] in ("announcements", "reminders") and parts[2] in ("on", "off"):
+        set_member_preference(uid, parts[1], parts[2] == "on")
+        await answer_callback(q, "Preference saved.")
+        await render(q.message, "Choose your subscription options. Updates are optional.", member_menu(uid), True)
+    else:
+        await answer_callback(q, "Invalid option.", show_alert=True)
+
+
+# ------------------------------------------------------- broadcast delivery
+BROADCAST_HELP = ("📢 Broadcast\n\nSend a text, photo, video or file to this bot. "
+                  "Reply to your message with /broadcast. Review the preview and "
+                  "recipient count before confirming. Only opted-in users receive announcements.")
+BROADCAST_SECONDS = 9.0
+BROADCAST_BATCH = 60
+
+
+def broadcast_for_update(admin_id, update_id):
+    with primary_db() as c:
+        return c.execute("""SELECT job_id,source_message,state FROM public.broadcast_jobs
+                             WHERE admin_id=%s AND update_id=%s""", (admin_id, update_id)).fetchone()
+
+
+def create_broadcast(admin_id, update_id, source_message):
+    token = new_action()
+    with primary_db() as c, c.transaction():
+        row = c.execute("""INSERT INTO public.broadcast_jobs(job_id,admin_id,update_id,source_message)
+                          VALUES(%s,%s,%s,%s) ON CONFLICT(update_id) DO NOTHING RETURNING job_id""",
+                        (token,admin_id,update_id,source_message)).fetchone()
+        if not row:
+            return c.execute("""SELECT job_id FROM public.broadcast_jobs
+                                WHERE admin_id=%s AND update_id=%s""", (admin_id,update_id)).fetchone()[0]
+        c.execute("""INSERT INTO public.broadcast_recipients(job_id,user_id)
+                     SELECT %s,user_id FROM public.bot_private_users
+                     WHERE announcements AND NOT blocked AND NOT(user_id=ANY(%s::bigint[]))""",
+                  (token, list(ADMIN_IDS)))
+        return token
+
+
+def broadcast_report(admin_id, token):
+    with primary_db() as c:
+        job = c.execute("""SELECT state,lease_until>now() FROM public.broadcast_jobs
+                           WHERE admin_id=%s AND job_id=%s""", (admin_id,token)).fetchone()
+        if not job:
+            return None
+        rows = c.execute("""SELECT state,count(*) FROM public.broadcast_recipients
+                             WHERE job_id=%s GROUP BY state""", (token,)).fetchall()
+        return job[0], bool(job[1]), dict(rows)
+
+
+def report_ui(admin_id, token):
+    report = broadcast_report(admin_id,token)
+    if report is None:
+        return "This broadcast is unavailable.", None
+    state, running, counts = report
+    total = sum(counts.values())
+    success = counts.get("sent",0)
+    failed = counts.get("failed",0) + counts.get("uncertain",0)
+    blocked = counts.get("blocked",0)
+    skipped = counts.get("skipped",0)
+    pending = counts.get("pending",0) + counts.get("attempting",0)
+    if state == "draft":
+        buttons = ([InlineKeyboardButton("✅ Send",callback_data=f"b:send:{token}")] if total else [])
+        buttons.append(InlineKeyboardButton("❌ Cancel",callback_data=f"b:cancel:{token}"))
+        return f"📢 Broadcast Preview\n\nRecipients: {total}", InlineKeyboardMarkup([buttons])
+    if state == "cancelled":
+        return "Broadcast cancelled. No messages sent.", None
+    title = "Broadcast in progress" if pending or running else "Broadcast Completed ✓"
+    text = (f"{title}\n\nTotal: {total}\n🟢 Successful: {success}\n"
+            f"🚫 Blocked: {blocked}\n🔴 Failed: {failed}")
+    if skipped:
+        text += f"\nSkipped (opted out): {skipped}"
+    if pending:
+        text += f"\nPending: {pending}"
+    if counts.get("uncertain"):
+        text += f"\nUncertain delivery (not retried): {counts['uncertain']}"
+    buttons = []
+    if pending and not running:
+        buttons.append([InlineKeyboardButton("Continue Broadcast",callback_data=f"b:continue:{token}")])
+    if counts.get("failed") and not pending and not running:
+        buttons.append([InlineKeyboardButton("Retry Failed",callback_data=f"b:retry:{token}")])
+    if running:
+        buttons.append([InlineKeyboardButton("Refresh",callback_data=f"b:refresh:{token}")])
+    buttons.append([InlineKeyboardButton("Main Menu",callback_data="d:home")])
+    return text, InlineKeyboardMarkup(buttons)
+
+
+async def broadcast_cmd(update, ctx):
+    if not is_admin(update):
+        return
+    uid = update.effective_user.id
+    mid = update.update_id
+    existing = broadcast_for_update(uid,mid)
+    if existing:
+        text,markup = report_ui(uid,existing[0])
+        await update.message.reply_text(text,reply_markup=markup)
+        return
+    source = update.message.reply_to_message
+    if (not source or not source.from_user or source.from_user.id != uid
+        or not any((source.text,source.photo,source.video,source.document,source.audio,
+                    source.animation,source.voice,source.video_note,source.sticker))):
+        await update.message.reply_text(BROADCAST_HELP)
+        return
+    # Copy into the admin's own bot chat, freezing the exact previewed content.
+    # Nothing is sent to members until the separate Send callback.
+    try:
+        preview = await ctx.bot.copy_message(chat_id=uid, from_chat_id=uid,
+                                             message_id=source.message_id)
+    except (BadRequest,Forbidden):
+        await update.message.reply_text("This message cannot be copied. Send the content again and reply with /broadcast.")
+        return
+    token = create_broadcast(uid,mid,preview.message_id)
+    text,markup = report_ui(uid,token)
+    await update.message.reply_text(text,reply_markup=markup)
+
+
+def cancel_broadcast(uid,token):
+    with primary_db() as c:
+        c.execute("""UPDATE public.broadcast_jobs SET state='cancelled'
+                     WHERE job_id=%s AND admin_id=%s AND state='draft'""",(token,uid))
+
+
+def acquire_broadcast(uid, token, action):
+    """One bounded worker at a time; no re-delivery on lost/ambiguous response."""
+    lease = new_action()
+    with primary_db() as c, c.transaction():
+        row = c.execute("""SELECT state,lease_until>now(),source_message FROM public.broadcast_jobs
+                           WHERE job_id=%s AND admin_id=%s FOR UPDATE""",(token,uid)).fetchone()
+        if not row or row[1] or row[0]=="cancelled":
+            return None
+        state, _, source = row
+        if ((action=="send" and state!="draft")
+            or (action=="continue" and state!="confirmed")
+            or (action=="retry" and state!="confirmed")):
+            return None
+        # A worker could have sent a message just before crashing. Treat its
+        # in-flight rows as uncertain, not retryable, to prevent duplicate sends.
+        c.execute("""UPDATE public.broadcast_recipients SET state='uncertain'
+                     WHERE job_id=%s AND state='attempting'""",(token,))
+        if action=="retry":
+            pending = c.execute("""SELECT 1 FROM public.broadcast_recipients WHERE job_id=%s AND state='pending' LIMIT 1""",(token,)).fetchone()
+            if pending:
+                return None
+            c.execute("""UPDATE public.broadcast_recipients SET state='pending'
+                         WHERE job_id=%s AND state='failed'""",(token,))
+        c.execute("""UPDATE public.broadcast_jobs SET state='confirmed',lease=%s,
+                     lease_until=now()+interval '90 seconds' WHERE job_id=%s""",(lease,token))
+        return lease,source
+
+
+def claim_recipient(token,lease):
+    with primary_db() as c, c.transaction():
+        # Claim only under the current lease, commit BEFORE external send.
+        job = c.execute("""SELECT 1 FROM public.broadcast_jobs WHERE job_id=%s
+                          AND lease=%s AND lease_until>now() FOR UPDATE""",(token,lease)).fetchone()
+        if not job:
+            return None
+        c.execute("""UPDATE public.broadcast_recipients r SET state='skipped'
+                     WHERE r.job_id=%s AND r.state='pending'
+                       AND NOT EXISTS(SELECT 1 FROM public.bot_private_users u
+                                      WHERE u.user_id=r.user_id AND u.announcements AND NOT u.blocked)""",(token,))
+        row = c.execute("""UPDATE public.broadcast_recipients SET state='attempting'
+                     WHERE job_id=%s AND user_id=(SELECT user_id FROM public.broadcast_recipients
+                       WHERE job_id=%s AND state='pending' ORDER BY user_id LIMIT 1)
+                     RETURNING user_id""",(token,token)).fetchone()
+        return row[0] if row else None
+
+
+def recipient_result(token,uid,state):
+    with primary_db() as c:
+        c.execute("""UPDATE public.broadcast_recipients SET state=%s
+                     WHERE job_id=%s AND user_id=%s AND state='attempting'""",(state,token,uid))
+
+
+def release_broadcast(token,lease):
+    with primary_db() as c:
+        c.execute("""UPDATE public.broadcast_jobs SET lease=NULL,lease_until=NULL
+                     WHERE job_id=%s AND lease=%s""",(token,lease))
+
+
+def explicitly_blocked(error):
+    return isinstance(error, Forbidden) and "blocked by" in str(error).lower()
+
+
+async def deliver_claimed_member(bot, source_chat, source, token, recipient):
+    # Hold preference row while making the bounded network request. An opt-out
+    # already saved before this request prevents delivery; an in-flight request
+    # cannot be recalled. No database transaction contains the original claim.
+    with primary_db() as c, c.transaction():
+        prefs = c.execute("""SELECT announcements,blocked FROM public.bot_private_users
+                          WHERE user_id=%s FOR UPDATE""",(recipient,)).fetchone()
+        stop = False
+        if not prefs or not prefs[0] or prefs[1]:
+            result = "skipped"
+        else:
+            try:
+                await asyncio.wait_for(bot.copy_message(chat_id=recipient,from_chat_id=source_chat,
+                                                       message_id=source),timeout=4)
+            except RetryAfter:
+                result, stop = "failed", True
+            except (Forbidden,BadRequest) as exc:
+                result = "blocked" if explicitly_blocked(exc) else "failed"
+                if result=="blocked":
+                    c.execute("""UPDATE public.bot_private_users
+                                 SET blocked=true,announcements=false,reminders=false
+                                 WHERE user_id=%s""",(recipient,))
+            except (NetworkError,TimeoutError):
+                result = "uncertain"
+            except Exception:
+                result = "uncertain"
+            else:
+                result = "sent"
+        c.execute("""UPDATE public.broadcast_recipients SET state=%s
+                     WHERE job_id=%s AND user_id=%s AND state='attempting'""",
+                  (result,token,recipient))
+    return stop
+
+
+async def deliver_broadcast(bot,uid,token,action):
+    worker = acquire_broadcast(uid,token,action)
+    if not worker:
+        return
+    lease, source = worker
+    deadline = time.monotonic()+BROADCAST_SECONDS
+    try:
+        for _ in range(BROADCAST_BATCH):
+            if time.monotonic() >= deadline:
+                break
+            recipient = claim_recipient(token,lease)
+            if recipient is None:
+                break
+            if await deliver_claimed_member(bot,uid,source,token,recipient):
+                break
+            await asyncio.sleep(.055)  # Stay under free Telegram broadcast rate.
+    finally:
+        release_broadcast(token,lease)
+
+
+async def broadcast_button(update,ctx):
+    q = update.callback_query
+    if not is_admin(update):
+        await answer_callback(q,"Not allowed",show_alert=True)
+        return
+    uid = update.effective_user.id
+    parts = q.data.split(":")
+    if parts==["b","help"]:
+        await answer_callback(q)
+        await render(q.message,BROADCAST_HELP,InlineKeyboardMarkup([[back()]]),True)
+        return
+    if len(parts)!=3 or parts[1] not in ("send","cancel","continue","retry","refresh"):
+        await answer_callback(q,"Invalid option.",show_alert=True)
+        return
+    action, token = parts[1:]
+    if broadcast_report(uid,token) is None:
+        await answer_callback(q,"Broadcast unavailable.",show_alert=True)
+        return
+    await answer_callback(q)
+    if action=="cancel":
+        cancel_broadcast(uid,token)
+    elif action in ("send","continue","retry"):
+        await deliver_broadcast(ctx.bot,uid,token,action)
+    text,markup = report_ui(uid,token)
+    await render(q.message,text,markup,True)
+
+
+# -------------------------------------------- opt-in automatic renewals
+def renewal_contact():
+    with primary_db() as c:
+        row = c.execute("SELECT value FROM public.bot_member_settings WHERE key='renewal_contact'").fetchone()
+    username = (row[0] if row else os.environ.get("RENEWAL_CONTACT_USERNAME","")).strip().lstrip("@")
+    return username if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}",username) else ""
+
+
+async def set_renewal_contact_cmd(update,ctx):
+    if not is_admin(update):
+        return
+    username = (ctx.args[0].strip().lstrip("@") if len(ctx.args)==1 else "")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}",username):
+        await update.message.reply_text("Usage: /setrenewalcontact @YourPersonalUsername")
+        return
+    with primary_db() as c:
+        c.execute("""INSERT INTO public.bot_member_settings(key,value) VALUES ('renewal_contact',%s)
+                    ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value""",(username,))
+    await update.message.reply_text(f"Renewal contact set to @{username}.")
+
+
+def eligible_renewals():
+    # Scheduled daily; target the calendar date three days away in configured TZ.
+    # Lifetime and expired rows cannot match, and channel scopes stay isolated.
+    with db() as c:
+        return c.execute("""SELECT s.user_id,s.expires_at FROM subscriptions s
+                    JOIN public.bot_private_users u ON u.user_id=s.user_id
+                    WHERE u.reminders AND NOT u.blocked AND s.expires_at>now()
+                      AND (s.expires_at AT TIME ZONE %s)::date =
+                          (now() AT TIME ZONE %s)::date + 3
+                      AND NOT EXISTS (SELECT 1 FROM renewal_notice_attempts a
+                          WHERE a.user_id=s.user_id AND a.expires_at=s.expires_at)
+                    ORDER BY s.expires_at,s.user_id""",(TZ.key,TZ.key)).fetchall()
+
+
+async def send_due_renewal(bot,uid,expiry,channel,contact):
+    # The Telegram membership check rejects users who left but whose historical
+    # subscription record is retained. No notice is sent just from joining.
+    try:
+        member = await asyncio.wait_for(bot.get_chat_member(active_channel(),uid),timeout=4)
+    except Exception:
+        return False
+    if not (member.status in ("member","administrator","creator","owner")
+            or (member.status=="restricted" and member.is_member)):
+        return False
+    # Claim exact expiry cycle durably before any network call. On crash or
+    # ambiguous timeout do not send the same notice twice.
+    with db() as c, c.transaction():
+        lock_user(c,uid)
+        row = c.execute("""SELECT s.name,s.plan_label FROM subscriptions s
+                      JOIN public.bot_private_users u ON u.user_id=s.user_id
+                      WHERE s.user_id=%s AND s.expires_at=%s AND s.expires_at>now()
+                        AND u.reminders AND NOT u.blocked
+                        AND (s.expires_at AT TIME ZONE %s)::date =
+                            (now() AT TIME ZONE %s)::date + 3""",(uid,expiry,TZ.key,TZ.key)).fetchone()
+        if not row:
+            return False
+        name, plan = row
+        claimed = c.execute("""INSERT INTO renewal_notice_attempts(user_id,expires_at,result)
+                            VALUES(%s,%s,'attempting') ON CONFLICT DO NOTHING RETURNING user_id""",(uid,expiry)).fetchone()
+        if not claimed:
+            return False
+    # Recheck and lock subscription and consent following the durable claim.
+    # Renewal cannot change the record between recheck and send.
+    with db() as c, c.transaction():
+        lock_user(c,uid)
+        latest = c.execute("""SELECT s.name,s.plan_label FROM subscriptions s
+                            JOIN public.bot_private_users u ON u.user_id=s.user_id
+                            WHERE s.user_id=%s AND s.expires_at=%s AND s.expires_at>now()
+                              AND u.reminders AND NOT u.blocked
+                            FOR UPDATE OF u""",(uid,expiry)).fetchone()
+        if not latest:
+            result = "skipped"
+        else:
+            name, plan = latest
+            text = renewal_text(name,expiry,channel)
+            text = text.replace(f"Expiry: {fmt(expiry)}", f"Plan: {plan or 'Timed'}\nExpiry: {fmt(expiry)}",1)
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton("Contact Admin",
+                        url=f"https://t.me/{contact}?text={quote('I want to renew my subscription.',safe='')}")]]) if contact else None
+            try:
+                await asyncio.wait_for(bot.send_message(uid,text,reply_markup=markup),timeout=4)
+            except (Forbidden,BadRequest) as exc:
+                result = "blocked" if explicitly_blocked(exc) else "failed"
+                if result=="blocked":
+                    c.execute("""UPDATE public.bot_private_users SET blocked=true,
+                                 announcements=false,reminders=false WHERE user_id=%s""",(uid,))
+            except RetryAfter:
+                result = "failed"
+            except Exception:
+                result = "uncertain"
+            else:
+                result = "sent"
+        c.execute("""UPDATE renewal_notice_attempts SET result=%s
+                     WHERE user_id=%s AND expires_at=%s""",(result,uid,expiry))
+
+    return result=="sent"
+
+
+async def send_due_renewals(bot):
+    rows = eligible_renewals()
+    if not rows:
+        return 0
+    channel = await channel_title(bot)
+    contact = renewal_contact()
+    # Keep the original daily removal job responsive. A small queue is expected;
+    # explicit rate limit and bounded per request, no mass user test messages.
+    count = 0
+    for uid, expiry in rows:
+        try:
+            count += bool(await send_due_renewal(bot,uid,expiry,channel,contact))
+        except Exception as exc:
+            print(f"Member renewal notice failed: {type(exc).__name__}")
+        await asyncio.sleep(.055)
+    return count
