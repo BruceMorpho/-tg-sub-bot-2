@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import urlsplit, parse_qs
 
 import psycopg
 import pytest
@@ -684,7 +685,11 @@ def test_renewals_opt_in_calendar_day_and_duplicate_suppression(monkeypatch):
     args=tg.send_message.call_args
     assert args.args[0]==820 and "Plan:" in args.args[1] and "Expiry:" in args.args[1]
     url=args.kwargs["reply_markup"].inline_keyboard[0][0].url
-    assert url=="https://t.me/TestAdminExample?text=I%20want%20to%20renew%20my%20subscription."
+    assert urlsplit(url).netloc=="t.me"
+    assert urlsplit(url).path=="/TestAdminExample"
+    draft=parse_qs(urlsplit(url).query)["text"][0]
+    assert draft.startswith("Hi, I want to renew my plan.\n\nChannel: First\nCurrent Plan: ")
+    assert "Expiry: " in draft and "Renew for:" not in draft and "Price:" not in draft
     assert asyncio.run(bot.send_due_renewals(tg))==0
     assert tg.send_message.await_count==1
 
@@ -754,7 +759,7 @@ def test_clean_member_start_and_disclosed_receipt_enrollment(monkeypatch):
     keys=msg.reply_text.call_args.kwargs["reply_markup"].inline_keyboard
     assert [[b.text for b in row] for row in keys]==[
         ["My Subscription","Expiry Date"],["My Receipt","Renew Plan"]]
-    assert keys[1][1].url=="https://t.me/TestAdminExample?text=I%20want%20to%20renew%20my%20subscription."
+    assert keys[1][1].callback_data=="m:renew" and keys[1][1].url is None
     assert bot.member_preferences(uid)==(False,True)
     assert [x.command for x in tg.set_my_commands.await_args.args[0]]==["start","subscribe","reminders","stop"]
     # An existing non-promotional opt-out is not silently changed by a Start.
@@ -832,3 +837,70 @@ def test_member_menu_exact_and_renewal_fallback(monkeypatch):
     assert [[b.text for b in row] for row in rows]==[
         ["My Subscription","Expiry Date"],["My Receipt","Renew Plan"]]
     assert rows[1][1].callback_data=="m:renew"
+
+
+def test_renewal_chooser_own_channel_and_prices(monkeypatch):
+    first=bot.CHANNEL_ID
+    second=-1003333333333
+    monkeypatch.setattr(bot,"CHANNEL_IDS",(first,second))
+    monkeypatch.setattr(bot,"renewal_contact",lambda:"TestAdminExample")
+    now=datetime(2027,1,28,5,tzinfo=timezone.utc)
+    records={(first,1001):("Own primary","ignored","1 Month"),(second,1001):("Own second",None,"Lifetime"),
+             (first,1002):("Other",now,"3 Months")}
+    records[(first,1001)]=("Own primary",now,"1 Month")
+    called=[]
+    def own(uid):
+        called.append((bot.active_channel(),uid))
+        return records.get((bot.active_channel(),uid)),None
+    monkeypatch.setattr(bot,"member_records",own)
+    async def title(_):
+        return "Primary actual" if bot.active_channel()==first else "Secondary actual"
+    monkeypatch.setattr(bot,"channel_title",title)
+    tg=SimpleNamespace()
+    text,markup=asyncio.run(bot.renewal_options(tg,1001))
+    assert text=="Choose your channel."
+    assert [x[0].text for x in markup.inline_keyboard]==["Primary actual","Secondary actual","Back"]
+    assert called==[(first,1001),(second,1001)]
+    text,markup=asyncio.run(bot.renewal_options(tg,1001,0))
+    assert text=="Choose your renewal plan."
+    keys=markup.inline_keyboard
+    assert [[b.text for b in row] for row in keys]==[
+        ["1 Month · ₹199","3 Months · ₹399"],["6 Months · ₹599","Lifetime · ₹1,299"],["Back"]]
+    assert keys[2][0].callback_data=="m:back"
+    for b,(plan,price) in zip([*keys[0],*keys[1]],bot.RENEWAL_PLANS):
+        assert urlsplit(b.url).path=="/TestAdminExample"
+        assert parse_qs(urlsplit(b.url).query)["text"]==[
+          f"Hi, I want to renew my plan.\n\nChannel: Primary actual\nCurrent Plan: 1 Month\nExpiry: 28 Jan 2027\nRenew for: {plan}\nPrice: {price}"]
+    _,markup=asyncio.run(bot.renewal_options(tg,1001,1))
+    assert "Expiry: No expiry" in parse_qs(urlsplit(markup.inline_keyboard[0][0].url).query)["text"][0]
+    text,markup=asyncio.run(bot.renewal_options(tg,1002))
+    assert text=="Choose your renewal plan."
+    text,_=asyncio.run(bot.renewal_options(tg,1002,1))
+    assert text=="That channel selection is no longer available."
+    text,markup=asyncio.run(bot.renewal_options(tg,1003))
+    assert text=="Choose your channel."
+    _,markup=asyncio.run(bot.renewal_options(tg,1003,1))
+    assert parse_qs(urlsplit(markup.inline_keyboard[0][0].url).query)["text"]==[
+      "Hi, I want to subscribe.\n\nChannel: Secondary actual\nPlan: 1 Month\nPrice: ₹199"]
+    assert bot.active_channel()==first
+
+
+def test_renewal_callback_and_back_private_guard(monkeypatch):
+    uid=1005
+    monkeypatch.setattr(bot,"member_preferences",lambda uid:(False,True))
+    monkeypatch.setattr(bot,"renewal_options",AsyncMock(return_value=("Choose your renewal plan.",bot.member_menu(uid))))
+    monkeypatch.setattr(bot,"render",AsyncMock())
+    q=SimpleNamespace(data="m:renew",message=SimpleNamespace(),answer=AsyncMock())
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=uid,first_name="Example"),
+                           effective_chat=SimpleNamespace(id=uid,type="private"))
+    tg=SimpleNamespace()
+    ctx=SimpleNamespace(bot=tg)
+    asyncio.run(bot.member_button(update,ctx))
+    bot.renewal_options.assert_awaited_once_with(tg,uid,None)
+    q.data="m:back"
+    asyncio.run(bot.member_button(update,ctx))
+    assert bot.render.await_args.args[1]=="Welcome to Charon, Example.\n\nManage your membership with ease."
+    q.data="m:renew:1"
+    update.effective_chat.type="group"
+    asyncio.run(bot.member_button(update,ctx))
+    assert bot.renewal_options.await_count==1
