@@ -149,7 +149,10 @@ def db():
                         user_id BIGINT PRIMARY KEY, started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                         announcements BOOLEAN NOT NULL DEFAULT false,
                         reminders BOOLEAN NOT NULL DEFAULT false,
-                        blocked BOOLEAN NOT NULL DEFAULT false)""")
+                        blocked BOOLEAN NOT NULL DEFAULT false,
+                        started_via_receipt BOOLEAN NOT NULL DEFAULT false)""")
+                    c.execute("""ALTER TABLE public.bot_private_users ADD COLUMN IF NOT EXISTS
+                                 started_via_receipt BOOLEAN NOT NULL DEFAULT false""")
                     c.execute("""CREATE TABLE IF NOT EXISTS public.bot_member_settings (
                         key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
                     c.execute("""CREATE TABLE IF NOT EXISTS public.broadcast_jobs (
@@ -640,8 +643,8 @@ def detailed_receipt(channel, plan, assigned, start, expiry, name, bot_username)
     return (f"Subscription Receipt🧾\n\nChannel: {channel}\nName: {display_name}\nPlan: {plan}\n"
             f"Activated: {fmt(assigned)} ({TZ.key})\nStart: {fmt(start)}\n"
             f"Expiry: {fmt(expiry)}\n\n"
-            "Please start our official bot to stay updated about your membership and renewals.\n"
-            f"👉 https://t.me/{bot_username}\n\nThank you for subscribing!")
+            "Please start our official bot for membership updates, renewal notices and occasional channel announcements.\n"
+            f"👉 https://t.me/{bot_username}?start=membership_updates\n\nThank you for subscribing!")
 
 
 _channel_title = None
@@ -1292,12 +1295,16 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             reply_markup=menu(),
         )
         await ensure_command_menu(ctx.bot, update.effective_chat.id)
-    elif update.effective_chat and update.effective_chat.type == "private" and update.effective_user:
-        record_private_start(update.effective_user.id)
+    elif private_member(update):
+        user = update.effective_user
+        # Only the disclosed receipt button supplies this affirmative opt-in for
+        # announcements; ordinary starts never enroll users in promotions.
+        record_private_start(user.id, ctx.args == ["membership_updates"])
         await update.message.reply_text(
-            "Welcome! View your subscription. Enable expiry reminders to get a notice 3 days before expiry, or enable optional announcements.",
-            reply_markup=member_menu(update.effective_user.id),
+            f"Welcome to Charon, {user.first_name or 'member'}.\n\nManage your membership with ease.",
+            reply_markup=member_menu(user.id),
         )
+        await ensure_member_commands(ctx.bot,user.id)
 
 
 async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1511,6 +1518,9 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("setrenewalcontact", set_renewal_contact_cmd))
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("subscribe", subscribe_cmd))
+    app.add_handler(CommandHandler("reminders", reminders_cmd))
+    app.add_handler(CommandHandler("stop", stop_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("find", find_cmd))
     app.add_handler(CommandHandler("list", list_cmd))
@@ -1541,10 +1551,16 @@ def primary_db():
         _channel_scope.reset(scope)
 
 
-def record_private_start(uid):
+def record_private_start(uid, receipt_opt_in=False):
+    # Renewal is transactional membership service. New starts default to a
+    # three-day expiry notice; old preferences (including explicit opt-outs
+    # and ambiguous legacy false values) remain unchanged on repeated starts.
     with primary_db() as c:
-        c.execute("""INSERT INTO public.bot_private_users(user_id) VALUES (%s)
-                     ON CONFLICT(user_id) DO UPDATE SET blocked=false""", (uid,))
+        c.execute("""INSERT INTO public.bot_private_users
+                       (user_id,announcements,reminders,started_via_receipt)
+                     VALUES (%s,%s,true,%s)
+                     ON CONFLICT(user_id) DO UPDATE SET blocked=false""",
+                  (uid,receipt_opt_in,receipt_opt_in))
 
 
 def member_preferences(uid):
@@ -1568,19 +1584,75 @@ def block_private_user(uid):
                      WHERE user_id=%s""", (uid,))
 
 
+MEMBER_COMMANDS = [
+    BotCommand("start","Open membership; 3-day expiry reminders for new starts"),
+    BotCommand("subscribe","Opt in to occasional channel announcements"),
+    BotCommand("reminders","Enable three-day renewal reminders"),
+    BotCommand("stop","Disable announcements and renewal reminders"),
+]
+_member_commands_cache = {}
+
+
+def private_member(update):
+    user, chat = update.effective_user, update.effective_chat
+    return bool(user and chat and chat.type=="private" and chat.id==user.id
+                and user.id not in ADMIN_IDS)
+
+
+async def ensure_member_commands(bot,uid):
+    now = time.monotonic()
+    if now-_member_commands_cache.get(uid,-1e9)<3600:
+        return
+    try:
+        await bot.set_my_commands(MEMBER_COMMANDS,scope=BotCommandScopeChat(uid))
+        _member_commands_cache[uid]=now
+        if len(_member_commands_cache)>1000:
+            _member_commands_cache.clear()
+    except Exception as exc:
+        print(f"member commands unavailable: {type(exc).__name__}")
+
+
+async def subscribe_cmd(update,ctx):
+    if not private_member(update):
+        return
+    if set_member_preference(update.effective_user.id,"announcements",True):
+        await update.message.reply_text("Subscribed to occasional channel announcements. Use /stop to stop updates.")
+    else:
+        await update.message.reply_text("Please use /start first.")
+
+
+async def reminders_cmd(update,ctx):
+    if not private_member(update):
+        return
+    if set_member_preference(update.effective_user.id,"reminders",True):
+        await update.message.reply_text("Three-day expiry reminders enabled. Use /stop to stop updates.")
+    else:
+        await update.message.reply_text("Please use /start first.")
+
+
+async def stop_cmd(update,ctx):
+    if not private_member(update):
+        return
+    with primary_db() as c:
+        c.execute("""UPDATE public.bot_private_users SET announcements=false,reminders=false
+                     WHERE user_id=%s""",(update.effective_user.id,))
+    await update.message.reply_text("Announcements and renewal reminders are disabled. Use /subscribe or /reminders to opt in again.")
+
+
 def member_menu(uid):
-    announcements, reminders = member_preferences(uid) or (False, False)
+    contact = renewal_contact()
+    renew = (InlineKeyboardButton("Renew Plan",
+             url=f"https://t.me/{contact}?text={quote('I want to renew my subscription.',safe='')}")
+             if contact else InlineKeyboardButton("Renew Plan",callback_data="m:renew"))
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📋 My Subscription Details", callback_data="m:details")],
-        [InlineKeyboardButton("📢 Announcements: " + ("ON" if announcements else "OFF"),
-                              callback_data="m:announcements:" + ("off" if announcements else "on"))],
-        [InlineKeyboardButton("🔔 Expiry reminders: " + ("ON" if reminders else "OFF"),
-                              callback_data="m:reminders:" + ("off" if reminders else "on"))],
+        [InlineKeyboardButton("My Subscription",callback_data="m:details"),
+         InlineKeyboardButton("Expiry Date",callback_data="m:expiry")],
+        [InlineKeyboardButton("My Receipt",callback_data="m:receipt"),renew],
     ])
 
 
 async def subscription_details(bot, uid):
-    lines = ["📋 My Subscription Details"]
+    lines = ["My Subscription"]
     for cid in CHANNEL_IDS:
         scope = _channel_scope.set(cid)
         try:
@@ -1603,26 +1675,98 @@ async def subscription_details(bot, uid):
     return "\n\n".join(lines)
 
 
-async def member_button(update, ctx):
-    q = update.callback_query
-    user, chat = update.effective_user, update.effective_chat
-    if not user or not chat or chat.type != "private" or chat.id != user.id:
-        await answer_callback(q, "Not allowed", show_alert=True)
+async def expiry_details(bot,uid):
+    lines=["Expiry Date"]
+    for cid in CHANNEL_IDS:
+        scope=_channel_scope.set(cid)
+        try:
+            row,_=member_records(uid)
+            title=await channel_title(bot)
+            if not row:
+                detail="No active subscription."
+            else:
+                expiry=row[1]
+                now=datetime.now(timezone.utc)
+                if expiry is None:
+                    detail="Expiry: Lifetime\nDays remaining: Unlimited"
+                else:
+                    days=max(0,ceil((expiry-now).total_seconds()/86400))
+                    detail=f"Expiry: {fmt(expiry)} ({TZ.key})\nDays remaining: {days}"
+                    if expiry<now:
+                        detail+="\nStatus: Expired (no active subscription)"
+            lines.append(f"{title}\n{detail}")
+        finally:
+            _channel_scope.reset(scope)
+    return "\n\n".join(lines)
+
+
+def own_receipt_record(uid):
+    # One consistent read of the CURRENT subscription and the most recent
+    # matching saved receipt for this private caller only, including Lifetime.
+    with db() as c:
+        return c.execute("""SELECT s.name,s.plan_label,s.expires_at,a.created_at,
+                    a.receipt_plan,a.receipt_start,a.receipt_expiry
+                    FROM subscriptions s LEFT JOIN LATERAL (
+                       SELECT created_at,receipt_plan,receipt_start,receipt_expiry
+                       FROM subscription_actions WHERE user_id=s.user_id
+                         AND receipt_plan IS NOT NULL
+                         AND receipt_expiry IS NOT DISTINCT FROM s.expires_at
+                       ORDER BY created_at DESC,action_id DESC LIMIT 1
+                    ) a ON true WHERE s.user_id=%s""",(uid,)).fetchone()
+
+
+async def member_receipts(bot,uid):
+    lines=[]
+    for cid in CHANNEL_IDS:
+        scope=_channel_scope.set(cid)
+        try:
+            title=await channel_title(bot)
+            row=own_receipt_record(uid)
+            if not row:
+                lines.append(f"{title}\nNo current subscription receipt available.")
+                continue
+            name,plan,expiry,assigned,receipt_plan,receipt_start,receipt_expiry=row
+            if assigned is not None and receipt_plan and receipt_start is not None:
+                username=bot.username
+                if not isinstance(username,str) or not re.fullmatch(r"[A-Za-z0-9_]+",username):
+                    raise RuntimeError("Bot username unavailable")
+                lines.append(detailed_receipt(title,receipt_plan,assigned,receipt_start,
+                                              receipt_expiry,name or str(uid),username))
+            else:
+                lines.append(f"{title}\nPlan: {plan or ('Lifetime' if expiry is None else 'Timed')}"
+                             f"\nExpiry: {fmt(expiry)}\n"
+                             "Receipt unavailable: original activation/start details were not saved.")
+        finally:
+            _channel_scope.reset(scope)
+    return "\n\n".join(lines)
+
+
+async def member_button(update,ctx):
+    q=update.callback_query
+    if not private_member(update):
+        await answer_callback(q,"Not allowed",show_alert=True)
         return
-    uid = user.id
+    uid=update.effective_user.id
     if member_preferences(uid) is None:
-        await answer_callback(q, "Please use /start first.", show_alert=True)
+        await answer_callback(q,"Please use /start first.",show_alert=True)
         return
-    parts = q.data.split(":")
-    if len(parts) == 2 and parts[1] == "details":
+    data=q.data
+    views={"m:details":subscription_details,"m:expiry":expiry_details,"m:receipt":member_receipts}
+    if data in views:
         await answer_callback(q)
-        await render(q.message, await subscription_details(ctx.bot, uid), member_menu(uid), True)
-    elif len(parts) == 3 and parts[1] in ("announcements", "reminders") and parts[2] in ("on", "off"):
-        set_member_preference(uid, parts[1], parts[2] == "on")
-        await answer_callback(q, "Preference saved.")
-        await render(q.message, "Choose your subscription options. Updates are optional.", member_menu(uid), True)
+        await render(q.message,await views[data](ctx.bot,uid),member_menu(uid),True)
+    elif data=="m:renew":
+        await answer_callback(q,"Renewal contact is unavailable. Please contact your channel admin.",show_alert=True)
+    elif re.fullmatch(r"m:(announcements|reminders):(on|off)",data):
+        # Old inline buttons may still be visible. OFF remains a valid opt-out;
+        # ON requires the new explicit command to avoid ambiguous stale taps.
+        _,kind,value=data.split(":")
+        if value=="off":
+            set_member_preference(uid,kind,False)
+        await answer_callback(q,"Use /subscribe, /reminders or /stop to manage updates.")
+        await render(q.message,"Manage your membership with ease.",member_menu(uid),True)
     else:
-        await answer_callback(q, "Invalid option.", show_alert=True)
+        await answer_callback(q,"Invalid option.",show_alert=True)
 
 
 # ------------------------------------------------------- broadcast delivery
