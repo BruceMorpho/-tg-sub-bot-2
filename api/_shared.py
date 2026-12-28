@@ -668,10 +668,55 @@ async def channel_title(bot):
     return chat.title
 
 
+def compact_receipt(text):
+    # The full receipt stays unchanged. Compress only its known format, never
+    # truncate a subscriber name, channel, plan, date or the official link.
+    lines=text.splitlines()
+    if not lines or lines[0]!="Subscription Receipt🧾":
+        return None
+    fields=[]
+    for key in ("Channel","Name","Plan","Activated","Start","Expiry"):
+        matches=[line for line in lines if line.startswith(key+": ")]
+        if len(matches)!=1:
+            return None
+        fields.append(matches[0])
+    links=[line[2:] for line in lines if line.startswith("👉 https://t.me/")]
+    if len(links)!=1:
+        return None
+    # Exact local dates and minute-resolution times, using ISO numeric format.
+    def short_date(line):
+        label, value = line.split(": ",1)
+        if value == "Lifetime":
+            return line
+        tz_suffix = ""
+        if label == "Activated" and value.endswith(f" ({TZ.key})"):
+            value = value[:-len(f" ({TZ.key})")]
+            tz_suffix = " IST" if TZ.key == "Asia/Kolkata" else f" ({TZ.key})"
+        try:
+            date = datetime.strptime(value,"%d %b %Y, %I:%M %p")
+        except ValueError:
+            return None
+        return f"{label}: {date:%Y-%m-%d %H:%M}{tz_suffix}"
+    dates=[short_date(line) for line in fields[3:]]
+    if any(line is None for line in dates):
+        return None
+    base="Subscription Receipt\n"+"\n".join(fields[:3]+dates)
+    instruction="Start bot for renewals & occasional announcements:"
+    compact=f"{base}\n{instruction}\n{links[0]}"
+    # Shorten only connective/header words further when necessary.
+    if len(compact)>256:
+        compact=f"Receipt\n"+"\n".join(fields[:3]+dates)+f"\nStart bot: renewals & occasional announcements\n{links[0]}"
+    return compact if 1<=len(compact)<=256 else None
+
+
 def receipt_buttons(uid, name, text, copy_label="Copy receipt"):
     rows = []
-    if len(text) <= 256:
+    if 1 <= len(text) <= 256:
         rows.append([scoped_button(copy_label, api_kwargs={"copy_text":{"text":text}})])
+    elif copy_label=="Copy receipt":
+        compact=compact_receipt(text)
+        if compact:
+            rows.append([scoped_button("Copy compact receipt",api_kwargs={"copy_text":{"text":compact}})])
     rows.append([chat_button("Open user chat", uid, name, text)])
     return InlineKeyboardMarkup(rows)
 
@@ -790,6 +835,7 @@ def menu():
             ],
             [scoped_button("🕘 Recently expired", callback_data="e:0"),
              InlineKeyboardButton("📢 Broadcast", callback_data="b:help")],
+            [scoped_button("👤 Bot Users", callback_data="d:botusers:0")],
             [
                 scoped_button("➕ Add / renew", callback_data="d:add"),
                 scoped_button("🔎 Find", callback_data="d:find"),
@@ -1074,6 +1120,9 @@ async def on_button_scoped(update, ctx, data):
         view = parts[1]
         if view in ("home", "stats"):
             await render(q.message, dashboard_text(), menu(), True)
+        elif view == "botusers":
+            page = int(parts[2]) if len(parts)==3 and parts[2].isdigit() else 0
+            await send_bot_users_page(q.message,page)
         elif view == "expiring":
             rows = expiring_soon(7)
             text = f"⏳ Expiring within 7 days ({len(rows)})\n\n"
@@ -1173,10 +1222,23 @@ async def on_button_scoped(update, ctx, data):
         if result == "ready":
             # Full receipt stays selectable/copyable even when longer than the
             # Telegram CopyTextButton's 256-character limit.
-            await q.message.reply_text("Receipt ready. Copy the next message and send it from your own Telegram account.")
+            markup=receipt_buttons(uid,name,receipt)
+            copy_rows=list(markup.inline_keyboard[:-1])
+            if copy_rows and len(receipt)>256:
+                help_text="Receipt ready. Copy compact receipt, or long-press the full receipt below to copy it exactly. Send it from your own Telegram account."
+            else:
+                help_text="Receipt ready. Copy the receipt below and send it from your own Telegram account."
+            await q.message.reply_text(help_text)
             try:
-                await q.message.reply_text(receipt,reply_markup=receipt_buttons(uid,name,receipt))
+                await q.message.reply_text(receipt,reply_markup=markup)
             except BadRequest:
+                # A privacy-rejected profile link must not discard a valid copy button.
+                if copy_rows:
+                    try:
+                        await q.message.reply_text(receipt,reply_markup=InlineKeyboardMarkup(copy_rows))
+                        return
+                    except BadRequest:
+                        pass
                 await q.message.reply_text(receipt)
         else:
             await q.message.reply_text("This receipt is no longer available. Open the current subscription first.")
@@ -1561,6 +1623,83 @@ def record_private_start(uid, receipt_opt_in=False):
                      VALUES (%s,%s,true,%s)
                      ON CONFLICT(user_id) DO UPDATE SET blocked=false""",
                   (uid,receipt_opt_in,receipt_opt_in))
+
+
+def bot_users_page(page):
+    """Bot-wide list of users who actually privately started, not channel joins."""
+    admins=list(ADMIN_IDS)
+    with primary_db() as c:
+        total,blocked,announcements,reminders=c.execute(
+            """SELECT count(*),count(*) FILTER(WHERE blocked),
+                      count(*) FILTER(WHERE announcements AND NOT blocked),
+                      count(*) FILTER(WHERE reminders AND NOT blocked)
+               FROM public.bot_private_users WHERE NOT(user_id=ANY(%s::bigint[]))""",(admins,)).fetchone()
+        page=min(max(page,0),max(0,(total-1)//PAGE_SIZE))
+        rows=c.execute("""SELECT user_id,started_at,blocked,announcements,reminders
+                          FROM public.bot_private_users WHERE NOT(user_id=ANY(%s::bigint[]))
+                          ORDER BY user_id LIMIT %s OFFSET %s""",
+                       (admins,PAGE_SIZE,page*PAGE_SIZE)).fetchall()
+    ids=[row[0] for row in rows]
+    records=[]
+    for cid in CHANNEL_IDS:
+        scope=_channel_scope.set(cid)
+        try:
+            if ids:
+                with db() as c:
+                    memberships=c.execute("""SELECT v.uid,s.user_id,s.name,s.expires_at,s.plan_label,p.name
+                              FROM unnest(%s::bigint[]) v(uid)
+                              LEFT JOIN subscriptions s ON s.user_id=v.uid
+                              LEFT JOIN pending_subscriptions p ON p.user_id=v.uid""",(ids,)).fetchall()
+                    records.append({r[0]:r[1:] for r in memberships})
+            else:
+                records.append({})
+        finally:
+            _channel_scope.reset(scope)
+    return (total,blocked,announcements,reminders),page,rows,records
+
+
+async def send_bot_users_page(message,page=0):
+    counts,page,rows,records=bot_users_page(page)
+    total,blocked,announcements,reminders=counts
+    pages=max(1,(total+PAGE_SIZE-1)//PAGE_SIZE)
+    lines=[f"Bot Users ({total})",
+           f"Recorded blocked: {blocked} | Announcements ON: {announcements} | Reminders ON: {reminders}",
+           f"Page {page+1}/{pages} · private bot starts only"]
+    now=datetime.now(timezone.utc)
+    for uid,started,is_blocked,ann,rem in rows:
+        names=[]
+        states=[]
+        for index,channel_records in enumerate(records,1):
+            rec=channel_records.get(uid)
+            member,name,expiry,plan,pending=rec if rec else (None,None,None,None,None)
+            saved=name or pending
+            if saved and saved not in names:
+                names.append(saved)
+            if member is not None:
+                state="Lifetime" if expiry is None else ("Active" if expiry>now else "Expired")
+                if plan and plan.lower()!=state.lower():
+                    state+=f" · {str(plan)[:80]}"
+            elif pending:
+                state="Pending approval"
+            else:
+                state="No subscription recorded"
+            states.append(f"Channel {index}: {state}")
+        display=" / ".join(" ".join(name.split())[:100] for name in names) or "Name not recorded"
+        flags="Blocked" if is_blocked else "Not known blocked"
+        lines.append(f"{display}\nID: {uid} | {flags}\nStarted: {fmt(started)}\n"+
+                     "\n".join(states))
+    if not rows:
+        lines.append("No private bot starts recorded yet.")
+    buttons=[]
+    nav=[]
+    if page:
+        nav.append(scoped_button("Previous",callback_data=f"d:botusers:{page-1}"))
+    if page+1<pages:
+        nav.append(scoped_button("Next",callback_data=f"d:botusers:{page+1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([back()])
+    await render(message,"\n\n".join(lines),InlineKeyboardMarkup(buttons),True)
 
 
 def member_preferences(uid):
