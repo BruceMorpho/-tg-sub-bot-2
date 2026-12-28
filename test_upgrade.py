@@ -738,3 +738,97 @@ def test_member_upgrade_preserves_existing_records_and_both_channels(two_channel
     assert tg.copy_message.await_count==1
     assert bot.CHANNEL_IDS==scopes
     assert snapshot()==before
+
+
+@pytest.mark.usefixtures("clean")
+def test_clean_member_start_and_disclosed_receipt_enrollment(monkeypatch):
+    monkeypatch.setenv("RENEWAL_CONTACT_USERNAME","TestAdminExample")
+    monkeypatch.setattr(bot,"_member_commands_cache",{})
+    tg=SimpleNamespace(set_my_commands=AsyncMock())
+    msg=SimpleNamespace(reply_text=AsyncMock())
+    uid=9101
+    update=SimpleNamespace(message=msg,effective_user=SimpleNamespace(id=uid,first_name="Example"),
+                           effective_chat=SimpleNamespace(id=uid,type="private"))
+    asyncio.run(bot.start(update,SimpleNamespace(bot=tg,args=[])))
+    assert msg.reply_text.call_args.args[0]=="Welcome to Charon, Example.\n\nManage your membership with ease."
+    keys=msg.reply_text.call_args.kwargs["reply_markup"].inline_keyboard
+    assert [[b.text for b in row] for row in keys]==[
+        ["My Subscription","Expiry Date"],["My Receipt","Renew Plan"]]
+    assert keys[1][1].url=="https://t.me/TestAdminExample?text=I%20want%20to%20renew%20my%20subscription."
+    assert bot.member_preferences(uid)==(False,True)
+    assert [x.command for x in tg.set_my_commands.await_args.args[0]]==["start","subscribe","reminders","stop"]
+    # An existing non-promotional opt-out is not silently changed by a Start.
+    asyncio.run(bot.stop_cmd(update,SimpleNamespace(bot=tg)))
+    asyncio.run(bot.start(update,SimpleNamespace(bot=tg,args=["membership_updates"])))
+    assert bot.member_preferences(uid)==(False,False)
+    # A new user starts via a receipt that disclosed announcements and reminders.
+    new_uid=9102
+    update.effective_user.id=new_uid
+    update.effective_chat.id=new_uid
+    asyncio.run(bot.start(update,SimpleNamespace(bot=tg,args=["membership_updates"])))
+    assert bot.member_preferences(new_uid)==(True,True)
+    now=datetime.now(timezone.utc)
+    receipt=bot.detailed_receipt("Example","1 month",now,now,now+timedelta(days=30),"Member","SampleBot")
+    assert "occasional channel announcements" in receipt and "renewal notices" in receipt
+    assert "https://t.me/SampleBot?start=membership_updates" in receipt
+    asyncio.run(bot.stop_cmd(update,SimpleNamespace(bot=tg)))
+    assert bot.member_preferences(new_uid)==(False,False)
+    asyncio.run(bot.subscribe_cmd(update,SimpleNamespace(bot=tg)))
+    assert bot.member_preferences(new_uid)==(True,False)
+    asyncio.run(bot.reminders_cmd(update,SimpleNamespace(bot=tg)))
+    assert bot.member_preferences(new_uid)==(True,True)
+
+
+@pytest.mark.usefixtures("clean")
+def test_additive_member_preference_migration_no_silent_reenrollment():
+    # Simulate v1 schema in disposable CI database only; old consent survives.
+    bot.record_private_start(9111)
+    bot.set_member_preference(9111,"reminders",False)
+    bot.set_member_preference(9111,"announcements",False)
+    bot.record_private_start(9112,True)
+    with bot.primary_db() as c:
+        c.execute("ALTER TABLE public.bot_private_users DROP COLUMN started_via_receipt")
+    bot._ready=False
+    bot.record_private_start(9111,True)
+    bot.record_private_start(9112,False)
+    assert bot.member_preferences(9111)==(False,False)
+    assert bot.member_preferences(9112)==(True,True)
+    with bot.primary_db() as c:
+        assert c.execute("SELECT started_via_receipt FROM public.bot_private_users WHERE user_id=9111").fetchone()==(False,)
+
+
+def test_own_expiry_and_receipt_two_channel_scope_preserves_records(two_channels,monkeypatch):
+    uid=9121
+    other_uid=9122
+    bot.apply_plan(uid,"Own primary","M1",bot.new_action())
+    bot.apply_plan(other_uid,"Different user name","M6",bot.new_action())
+    marker=bot._channel_scope.set(two_channels)
+    try:
+        # Legacy lifetime record without a saved receipt timestamp.
+        with bot.db() as c:
+            c.execute("INSERT INTO subscriptions(user_id,name,expires_at,plan_label) VALUES(%s,%s,NULL,%s)",
+                      (uid,"Own legacy second","Lifetime"))
+        bot.apply_plan(other_uid,"Other secret member","M3",bot.new_action())
+    finally:
+        bot._channel_scope.reset(marker)
+    async def title(_):
+        return "Primary" if bot.active_channel()==bot.CHANNEL_ID else "Secondary"
+    monkeypatch.setattr(bot,"channel_title",title)
+    tg=SimpleNamespace(username="SampleBot")
+    receipts=asyncio.run(bot.member_receipts(tg,uid))
+    assert "Name: Own primary" in receipts and "Activated:" in receipts and "Start:" in receipts
+    assert "Secondary" in receipts and "Receipt unavailable" in receipts
+    assert "Other secret member" not in receipts and "Different user name" not in receipts
+    assert receipts.count("Activated:")==1
+    expiry=asyncio.run(bot.expiry_details(tg,uid))
+    assert "Primary" in expiry and "Secondary" in expiry and "Days remaining: Unlimited" in expiry
+    assert bot.get_row(other_uid)[0]=="Different user name"
+    assert bot.active_channel()==bot.CHANNEL_ID
+
+
+def test_member_menu_exact_and_renewal_fallback(monkeypatch):
+    monkeypatch.setattr(bot,"renewal_contact",lambda:"")
+    rows=bot.member_menu(999).inline_keyboard
+    assert [[b.text for b in row] for row in rows]==[
+        ["My Subscription","Expiry Date"],["My Receipt","Renew Plan"]]
+    assert rows[1][1].callback_data=="m:renew"
