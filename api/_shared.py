@@ -881,7 +881,7 @@ def dashboard_text():
     )
 
 
-async def render(message, text, markup=None, edit=False):
+async def render(message, text, markup=None, edit=False, **kwargs):
     text = scoped_text(text)
     if SECOND_CHANNEL_ID and active_channel() == SECOND_CHANNEL_ID:
         # Instructions refer to explicit secondary-channel command aliases.
@@ -890,17 +890,17 @@ async def render(message, text, markup=None, edit=False):
         from telegram.error import BadRequest
 
         try:
-            await message.edit_text(text, reply_markup=markup)
+            await message.edit_text(text, reply_markup=markup, **kwargs)
         except BadRequest as e:
             reason = str(e).lower()
             if "message is not modified" in reason:
                 return
             if "message can't be edited" in reason or "message to edit not found" in reason:
-                await message.reply_text(text,reply_markup=markup)
+                await message.reply_text(text,reply_markup=markup, **kwargs)
                 return
             raise
     else:
-        await message.reply_text(text, reply_markup=markup)
+        await message.reply_text(text, reply_markup=markup, **kwargs)
 
 
 async def report_failure(kind, error):
@@ -1827,7 +1827,7 @@ async def renewal_options(bot,uid,selected=None):
         finally:
             _channel_scope.reset(scope)
     existing=[entry for entry in records if entry[1] is not None]
-    available=existing or records
+    available=existing
     if selected is not None:
         available=[entry for entry in available if entry[0]==selected]
         if not available:
@@ -1844,13 +1844,15 @@ async def renewal_options(bot,uid,selected=None):
         finally:
             _channel_scope.reset(scope)
     back=InlineKeyboardButton("Back",callback_data="m:back")
+    if not available:
+        contact_button=InlineKeyboardButton("Contact Admin",url=renewal_link(
+            contact,"Hi, I want to subscribe. Please share the available plans."))
+        return "No current subscription. Contact Admin for available plans.",InlineKeyboardMarkup([[contact_button],[back]])
     if len(available)>1:
         options=[]
         for index,_ in available:
             options.append([InlineKeyboardButton(await title_for(index),callback_data=f"m:renew:{index}")])
         return "Choose your channel.",InlineKeyboardMarkup(options+[[back]])
-    if not available:
-        return "No channels available.",member_menu(uid)
     index,row=available[0]
     title=await title_for(index)
     buttons=[InlineKeyboardButton(f"{plan} · {price}",url=renewal_link(contact,renewal_draft(title,row,(plan,price))))
@@ -1863,7 +1865,9 @@ async def subscription_details(bot, uid):
     for cid in CHANNEL_IDS:
         scope = _channel_scope.set(cid)
         try:
-            row, pending = member_records(uid)
+            row, _ = member_records(uid)
+            if not row:
+                continue
             title = await channel_title(bot)
             if row:
                 name, expiry, plan = row
@@ -1872,15 +1876,11 @@ async def subscription_details(bot, uid):
                 days = "Unlimited" if expiry is None else str(max(0, ceil((expiry-now).total_seconds()/86400)))
                 detail = (f"Plan: {plan or ('Lifetime' if expiry is None else 'Timed')}\n"
                           f"Status: {status}\nExpiry: {fmt(expiry)}\nDays remaining: {days}")
-            elif pending:
-                detail = "Status: Pending approval"
-            else:
-                detail = "No subscription recorded."
             lines.append(f"{title}\n{detail}")
         finally:
             _channel_scope.reset(scope)
-    return "\n\n".join(lines)
-
+    return "\n\n".join(lines) if len(lines)>1 else "No current subscription."
+    
 
 async def expiry_details(bot,uid):
     lines=["Expiry Date"]
@@ -1888,10 +1888,10 @@ async def expiry_details(bot,uid):
         scope=_channel_scope.set(cid)
         try:
             row,_=member_records(uid)
-            title=await channel_title(bot)
             if not row:
-                detail="No active subscription."
-            else:
+                continue
+            title=await channel_title(bot)
+            if row:
                 expiry=row[1]
                 now=datetime.now(timezone.utc)
                 if expiry is None:
@@ -1904,7 +1904,7 @@ async def expiry_details(bot,uid):
             lines.append(f"{title}\n{detail}")
         finally:
             _channel_scope.reset(scope)
-    return "\n\n".join(lines)
+    return "\n\n".join(lines) if len(lines)>1 else "No current subscription."
 
 
 def own_receipt_record(uid):
@@ -1922,30 +1922,45 @@ def own_receipt_record(uid):
                     ) a ON true WHERE s.user_id=%s""",(uid,)).fetchone()
 
 
+def member_receipt_date(value):
+    if value is None:
+        return "Lifetime"
+    tz="IST" if TZ.key=="Asia/Kolkata" else TZ.key
+    return f"{fmt(value)} {tz}"
+
+
 async def member_receipts(bot,uid):
+    # Read only this member's actual subscription(s); do not fetch or reveal
+    # the name of a configured channel when no own matching record exists.
     lines=[]
     for cid in CHANNEL_IDS:
         scope=_channel_scope.set(cid)
         try:
-            title=await channel_title(bot)
             row=own_receipt_record(uid)
             if not row:
-                lines.append(f"{title}\nNo current subscription receipt available.")
                 continue
+            title=await channel_title(bot)
             name,plan,expiry,assigned,receipt_plan,receipt_start,receipt_expiry=row
-            if assigned is not None and receipt_plan and receipt_start is not None:
-                username=bot.username
-                if not isinstance(username,str) or not re.fullmatch(r"[A-Za-z0-9_]+",username):
-                    raise RuntimeError("Bot username unavailable")
-                lines.append(detailed_receipt(title,receipt_plan,assigned,receipt_start,
-                                              receipt_expiry,name or str(uid),username))
+            name=name or str(uid)
+            uname=username_of(name)
+            member=f"@{uname}" if uname else " ".join(plain_name(name).split())
+            label=receipt_plan or plan or ("Lifetime" if expiry is None else "Not recorded")
+            fields=["Subscription Receipt 🧾",f"Channel: {title}",f"Name: {member}",f"Plan: {label}"]
+            if receipt_start is not None:
+                fields.append(f"Start: {member_receipt_date(receipt_start)}")
             else:
-                lines.append(f"{title}\nPlan: {plan or ('Lifetime' if expiry is None else 'Timed')}"
-                             f"\nExpiry: {fmt(expiry)}\n"
-                             "Receipt unavailable: original activation/start details were not saved.")
+                fields.append("Start: Not recorded")
+            fields.append(f"Expiry: {member_receipt_date(expiry)}")
+            lines.append("\n".join(html.escape(field) for field in fields))
         finally:
             _channel_scope.reset(scope)
-    return "\n\n".join(lines)
+    if not lines:
+        return "No current subscription receipt available."
+    username=bot.username
+    if not isinstance(username,str) or not re.fullmatch(r"[A-Za-z0-9_]+",username):
+        raise RuntimeError("Bot username unavailable")
+    return ("\n\n".join(lines)+"\n\nStart our official membership bot for subscription details, renewals, reminders and channel updates: "
+            f'<a href="https://t.me/{username}?start=membership_updates">Start Charon Bot</a>')
 
 
 async def member_button(update,ctx):
@@ -1961,7 +1976,8 @@ async def member_button(update,ctx):
     views={"m:details":subscription_details,"m:expiry":expiry_details,"m:receipt":member_receipts}
     if data in views:
         await answer_callback(q)
-        await render(q.message,await views[data](ctx.bot,uid),member_menu(uid),True)
+        options={"parse_mode":"HTML","disable_web_page_preview":True} if data=="m:receipt" else {}
+        await render(q.message,await views[data](ctx.bot,uid),member_menu(uid),True,**options)
     elif data=="m:renew" or re.fullmatch(r"m:renew:[0-9]+",data):
         await answer_callback(q)
         selected=None if data=="m:renew" else int(data.rsplit(":",1)[1])
