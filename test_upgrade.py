@@ -326,14 +326,14 @@ def test_receipt_prepares_dates_without_sending_or_marking(monkeypatch):
     tg=SimpleNamespace(username="CharonTestBot",get_chat=AsyncMock(return_value=SimpleNamespace(title="Example channel")),send_message=AsyncMock())
     outcome,text,name=asyncio.run(bot.prepare_receipt(tg,301,action))
     assert outcome=="ready"
-    assert all(x in text for x in ("Example channel", "Activated:", "Start:", "Expiry:"))
+    assert all(x in text for x in ("Example channel", "Start:", "Expiry:")) and "Activated:" not in text
     buttons=[b for row in bot.receipt_buttons(301,name,text).inline_keyboard for b in row]
     # The full receipt stays selectable; the compact copy retains all fields and the official link.
-    assert "https://t.me/CharonTestBot" in text and "Thank you for subscribing!" in text
+    assert "https://t.me/CharonTestBot" in text and "Thank you" not in text and "Activated:" not in text
     copied=[b.to_dict()["copy_text"]["text"] for b in buttons if "copy_text" in b.to_dict()]
     assert len(copied)==1 and len(copied[0])<=256
     assert any(b.text=="Copy compact receipt" for b in buttons)
-    assert all(x in copied[0] for x in ("Example channel","Activated:","Start:","Expiry:","CharonTestBot?start=membership_updates","occasional announcements"))
+    assert all(x in copied[0] for x in ("Example channel","Start:","Expiry:","CharonTestBot?start=membership_updates","channel updates"))
     assert any(b.url and b.url.startswith("https://t.me/member?text=") for b in buttons)
     assert asyncio.run(bot.prepare_receipt(tg,301,action))[0]=="ready"
     tg.send_message.assert_not_awaited()
@@ -355,11 +355,11 @@ def test_receipt_with_no_username_and_previously_marked_sent(monkeypatch):
     assert outcome=="ready" and "Lifetime" in text
     buttons=[b for row in bot.receipt_buttons(302,name,text).inline_keyboard for b in row]
     # The full receipt stays selectable; the compact copy retains all fields and the official link.
-    assert "https://t.me/CharonTestBot" in text and "Thank you for subscribing!" in text
+    assert "https://t.me/CharonTestBot" in text and "Thank you" not in text and "Activated:" not in text
     copied=[b.to_dict()["copy_text"]["text"] for b in buttons if "copy_text" in b.to_dict()]
     assert len(copied)==1 and len(copied[0])<=256
     assert any(b.text=="Copy compact receipt" for b in buttons)
-    assert all(x in copied[0] for x in ("Example channel","Activated:","Start:","Expiry:","CharonTestBot?start=membership_updates","occasional announcements"))
+    assert all(x in copied[0] for x in ("Example channel","Start:","Expiry:","CharonTestBot?start=membership_updates","channel updates"))
     assert any(b.url=="tg://user?id=302" and b.text=="Open user profile" for b in buttons)
     tg.send_message.assert_not_awaited()
 
@@ -664,9 +664,9 @@ def test_broadcast_command_is_admin_only_and_requires_reply():
 def test_receipt_has_dynamic_bot_link_and_member_name():
     now=datetime.now(timezone.utc)
     receipt=bot.detailed_receipt("Sample", "1 month",now,now,now+timedelta(days=30),"Member (@sample)","SampleBot")
-    assert receipt.startswith("Subscription Receipt🧾")
+    assert receipt.startswith("Subscription Receipt 🧾")
     assert "Name: @sample" in receipt and "https://t.me/SampleBot" in receipt
-    assert "Thank you for subscribing!" in receipt
+    assert "Thank you" not in receipt and "Activated:" not in receipt
 
 
 @pytest.mark.usefixtures("clean")
@@ -778,7 +778,7 @@ def test_clean_member_start_and_disclosed_receipt_enrollment(monkeypatch):
     assert bot.member_preferences(new_uid)==(True,True)
     now=datetime.now(timezone.utc)
     receipt=bot.detailed_receipt("Example","1 month",now,now,now+timedelta(days=30),"Member","SampleBot")
-    assert "occasional channel announcements" in receipt and "renewal notices" in receipt
+    assert "channel updates" in receipt and "reminders" in receipt
     assert "https://t.me/SampleBot?start=membership_updates" in receipt
     asyncio.run(bot.stop_cmd(update,SimpleNamespace(bot=tg)))
     assert bot.member_preferences(new_uid)==(False,False)
@@ -917,7 +917,7 @@ def test_receipt_copy_limit_name_and_link_preservation():
     compact=bot.compact_receipt(receipt)
     assert compact and len(compact)<=256
     assert "Name: @example" in compact and "Plan: 1 month" in compact
-    assert "Activated: 2026-12-28 06:00 IST" in compact and "Expiry: 2027-01-28 06:00" in compact
+    assert "Start: 2026-12-28 06:00 IST" in compact and "Expiry: 2027-01-28 06:00 IST" in compact and "Activated:" not in compact
     assert "Start bot:" in compact and "https://t.me/CharonTestBot?start=membership_updates" in compact
     rows=bot.receipt_buttons(301,"Member",receipt).inline_keyboard
     assert rows[0][0].text=="Copy compact receipt"
@@ -938,7 +938,8 @@ def test_receipt_privacy_fallback_retains_compact_copy(monkeypatch):
     q=SimpleNamespace(data="t:301:abc",answer=AsyncMock(),message=SimpleNamespace(reply_text=reply))
     update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(id=42,type="private"))
     asyncio.run(bot.on_button(update,SimpleNamespace(bot=SimpleNamespace())))
-    assert reply.await_count==3 and reply.await_args.args[0]==receipt
+    assert reply.await_count==3 and reply.await_args.args[0]==bot.receipt_html(receipt)
+    assert reply.await_args.kwargs["parse_mode"]=="HTML" and reply.await_args.kwargs["disable_web_page_preview"] is True
     assert reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text=="Copy compact receipt"
 
 
@@ -1068,3 +1069,46 @@ def test_member_receipt_html_escapes_dynamic_fields(monkeypatch):
     assert "&lt;b&gt;Member &amp; test&lt;/b&gt;" in result
     assert result.count("<a href=")==1 and result.count("</a>")==1
     assert "Start Charon Bot</a>" in result
+
+
+def test_admin_receipt_matches_member_and_keeps_link(monkeypatch):
+    now=datetime(2026,12,28,0,30,tzinfo=timezone.utc)
+    expiry=now+timedelta(days=31)
+    raw=bot.detailed_receipt("Channel <x> & Y","1 month",now-timedelta(days=2),now,expiry,"<b>Member & Test</b>","CharonTestBot")
+    assert "Activated" not in raw
+    monkeypatch.setattr(bot,"prepare_receipt",AsyncMock(return_value=("ready",raw,"<b>Member & Test</b>")))
+    monkeypatch.setattr(bot,"CHANNEL_IDS",(bot.CHANNEL_ID,))
+    monkeypatch.setattr(bot,"own_receipt_record",lambda uid:("<b>Member & Test</b>","1 month",expiry,now,"1 month",now,expiry))
+    monkeypatch.setattr(bot,"channel_title",AsyncMock(return_value="Channel <x> & Y"))
+    member=asyncio.run(bot.member_receipts(SimpleNamespace(username="CharonTestBot"),301))
+    reply=AsyncMock()
+    q=SimpleNamespace(data="t:301:abc",answer=AsyncMock(),message=SimpleNamespace(reply_text=reply))
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(id=42,type="private"))
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=SimpleNamespace())))
+    assert reply.await_count==2 and reply.await_args.args[0]==member
+    assert "Channel &lt;x&gt; &amp; Y" in member and "&lt;b&gt;Member &amp; Test&lt;/b&gt;" in member
+    assert "Activated:" not in member and "[Channel" not in member
+    assert member.endswith('<a href="https://t.me/CharonTestBot?start=membership_updates">Start Charon Bot</a>')
+    assert reply.await_args.kwargs["parse_mode"]=="HTML" and reply.await_args.kwargs["disable_web_page_preview"] is True
+    buttons=reply.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any(b.to_dict().get("copy_text",{}).get("text","").endswith("https://t.me/CharonTestBot?start=membership_updates") for row in buttons for b in row)
+    # Nonadmin and group cannot fetch or display another member's receipt.
+    for uid,chat in [(999,"private"),(42,"group")]:
+        update.effective_user.id=uid;update.effective_chat.type=chat
+        asyncio.run(bot.on_button(update,SimpleNamespace(bot=SimpleNamespace())))
+    assert bot.prepare_receipt.await_count==1 and reply.await_count==2
+
+
+def test_admin_long_receipt_plaintext_fallback_includes_link(monkeypatch):
+    now=datetime(2026,12,28,0,30,tzinfo=timezone.utc)
+    raw=bot.detailed_receipt("A"*200,"1 month",now,now,now,"B"*50,"CharonTestBot")
+    monkeypatch.setattr(bot,"prepare_receipt",AsyncMock(return_value=("ready",raw,"B"*50)))
+    reply=AsyncMock()
+    q=SimpleNamespace(data="t:301:abc",answer=AsyncMock(),message=SimpleNamespace(reply_text=reply))
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=42),effective_chat=SimpleNamespace(id=42,type="private"))
+    asyncio.run(bot.on_button(update,SimpleNamespace(bot=SimpleNamespace())))
+    assert reply.await_count==4
+    assert reply.await_args_list[1].args[0]==bot.receipt_html(raw)
+    assert reply.await_args_list[1].kwargs["parse_mode"]=="HTML"
+    assert reply.await_args.args[0]==raw and "https://t.me/CharonTestBot?start=membership_updates" in raw
+    assert "parse_mode" not in reply.await_args.kwargs
