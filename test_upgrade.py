@@ -825,10 +825,10 @@ def test_own_expiry_and_receipt_two_channel_scope_preserves_records(two_channels
     monkeypatch.setattr(bot,"channel_title",title)
     tg=SimpleNamespace(username="SampleBot")
     receipts=asyncio.run(bot.member_receipts(tg,uid))
-    assert "Name: Own primary" in receipts and "Activated:" in receipts and "Start:" in receipts
-    assert "Secondary" in receipts and "Receipt unavailable" in receipts
+    assert "Name: Own primary" in receipts and "Start:" in receipts
+    assert "Secondary" in receipts and "Start: Not recorded" in receipts
     assert "Other secret member" not in receipts and "Different user name" not in receipts
-    assert receipts.count("Activated:")==1
+    assert receipts.count("https://t.me/SampleBot?start=membership_updates")==1 and "Thank you" not in receipts
     expiry=asyncio.run(bot.expiry_details(tg,uid))
     assert "Primary" in expiry and "Secondary" in expiry and "Days remaining: Unlimited" in expiry
     assert bot.get_row(other_uid)[0]=="Different user name"
@@ -882,10 +882,11 @@ def test_renewal_chooser_own_channel_and_prices(monkeypatch):
     text,_=asyncio.run(bot.renewal_options(tg,1002,1))
     assert text=="That channel selection is no longer available."
     text,markup=asyncio.run(bot.renewal_options(tg,1003))
-    assert text=="Choose your channel."
-    _,markup=asyncio.run(bot.renewal_options(tg,1003,1))
+    assert text=="No current subscription. Contact Admin for available plans."
     assert parse_qs(urlsplit(markup.inline_keyboard[0][0].url).query)["text"]==[
-      "Hi, I want to subscribe.\n\nChannel: Secondary actual\nPlan: 1 Month\nPrice: ₹199"]
+      "Hi, I want to subscribe. Please share the available plans."]
+    text,_=asyncio.run(bot.renewal_options(tg,1003,1))
+    assert text=="That channel selection is no longer available."
     assert bot.active_channel()==first
 
 
@@ -992,3 +993,78 @@ def test_bot_users_admin_guard(monkeypatch):
         update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=uid),effective_chat=SimpleNamespace(id=uid,type=chat))
         asyncio.run(bot.on_button(update,SimpleNamespace()))
     page.assert_not_awaited()
+
+
+def test_member_views_hide_unsubscribed_channel_names_at_callback(monkeypatch):
+    first=bot.CHANNEL_ID
+    second=-1003333333333
+    monkeypatch.setattr(bot,"CHANNEL_IDS",(first,second))
+    monkeypatch.setattr(bot,"member_preferences",lambda uid:(False,True))
+    monkeypatch.setattr(bot,"renewal_contact",lambda:"TestAdminExample")
+    now=datetime(2026,12,28,0,30,tzinfo=timezone.utc)
+    expiry=now+timedelta(days=31)
+    own={first:("Own name",expiry,"1 month")}
+    title_calls=[]
+    lookup_calls=[]
+    def records(uid):
+        lookup_calls.append(uid)
+        return own.get(bot.active_channel()) if uid==1001 else None,None
+    def receipt(uid):
+        lookup_calls.append(uid)
+        if uid==1001 and bot.active_channel()==first:
+            return ("Own name","1 month",expiry,now-timedelta(days=2),"1 month",now,expiry)
+        return None
+    async def title(_):
+        title_calls.append(bot.active_channel())
+        return "Private Primary" if bot.active_channel()==first else "Private Secondary"
+    monkeypatch.setattr(bot,"member_records",records)
+    monkeypatch.setattr(bot,"own_receipt_record",receipt)
+    monkeypatch.setattr(bot,"channel_title",title)
+    q=SimpleNamespace(data="",message=SimpleNamespace(edit_text=AsyncMock()),answer=AsyncMock())
+    update=SimpleNamespace(callback_query=q,effective_user=SimpleNamespace(id=1001,first_name="Member"),
+                           effective_chat=SimpleNamespace(id=1001,type="private"))
+    ctx=SimpleNamespace(bot=SimpleNamespace(username="CharonTestBot"))
+    for data in ("m:details","m:expiry","m:receipt","m:renew"):
+        q.data=data
+        asyncio.run(bot.member_button(update,ctx))
+        text=q.message.edit_text.await_args.args[0]
+        markup=q.message.edit_text.await_args.kwargs["reply_markup"]
+        assert "Private Secondary" not in text and "Private Secondary" not in str(markup)
+        if data!="m:renew":
+            assert "Private Primary" in text
+        if data=="m:receipt":
+            assert "Subscription Receipt" in text and "Name: Own name" in text and "Plan: 1 month" in text
+            assert "Start: 28 Dec 2026, 06:00 AM IST" in text and "Expiry: 28 Jan 2027, 06:00 AM IST" in text
+            assert "Activated:" not in text and "Thank you" not in text
+            assert "Start our official membership bot for subscription details, renewals, reminders and channel updates: " in text
+            assert '<a href="https://t.me/CharonTestBot?start=membership_updates">Start Charon Bot</a>' in text
+            assert q.message.edit_text.await_args.kwargs["parse_mode"]=="HTML"
+            assert q.message.edit_text.await_args.kwargs["disable_web_page_preview"] is True
+    assert title_calls==[first]*4 and lookup_calls==[1001]*8
+    update.effective_user.id=1002;update.effective_chat.id=1002
+    title_calls.clear()
+    for data in ("m:details","m:expiry","m:receipt","m:renew","m:renew:1"):
+        q.data=data
+        asyncio.run(bot.member_button(update,ctx))
+        text=q.message.edit_text.await_args.args[0]
+        markup=q.message.edit_text.await_args.kwargs["reply_markup"]
+        assert "Private" not in text and "Private" not in str(markup)
+    assert title_calls==[]
+    previous=q.message.edit_text.await_count
+    update.effective_chat.type="group"
+    q.data="m:receipt"
+    asyncio.run(bot.member_button(update,ctx))
+    assert q.message.edit_text.await_count==previous
+    assert bot.active_channel()==first
+
+
+def test_member_receipt_html_escapes_dynamic_fields(monkeypatch):
+    now=datetime(2026,12,28,0,30,tzinfo=timezone.utc)
+    monkeypatch.setattr(bot,"CHANNEL_IDS",(bot.CHANNEL_ID,))
+    monkeypatch.setattr(bot,"own_receipt_record",lambda uid:("<b>Member & test</b>","1 month",now,now,"1 month",now,now))
+    monkeypatch.setattr(bot,"channel_title",AsyncMock(return_value="Channel <x> & Y"))
+    result=asyncio.run(bot.member_receipts(SimpleNamespace(username="CharonTestBot"),12345))
+    assert "Channel &lt;x&gt; &amp; Y" in result
+    assert "&lt;b&gt;Member &amp; test&lt;/b&gt;" in result
+    assert result.count("<a href=")==1 and result.count("</a>")==1
+    assert "Start Charon Bot</a>" in result
