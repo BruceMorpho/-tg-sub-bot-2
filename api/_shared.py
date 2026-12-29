@@ -637,14 +637,35 @@ def receipt_text(name, exp) -> str:
         return f"Hi {plain_name(name)}, your subscription is active. Expiry: {date}. Thank you!"
 
 
+RECEIPT_CTA = "Start our official membership bot for subscription details, renewals, reminders and channel updates"
+
+
+def receipt_block(channel,plan,start,expiry,name):
+    # Shared visible field set for both admin and member receipts.
+    uname=username_of(name)
+    display_name=f"@{uname}" if uname else " ".join(plain_name(name).split())
+    return "\n".join(["Subscription Receipt 🧾",f"Channel: {channel}",f"Name: {display_name}",
+          f"Plan: {plan}",f"Start: {member_receipt_date(start) if start is not None else 'Not recorded'}",
+          f"Expiry: {member_receipt_date(expiry)}"])
+
+
+def receipt_plaintext(body,bot_username):
+    if not isinstance(bot_username,str) or not re.fullmatch(r"[A-Za-z0-9_]+",bot_username):
+        raise RuntimeError("Bot username unavailable")
+    return f"{body}\n\n{RECEIPT_CTA}:\nhttps://t.me/{bot_username}?start=membership_updates"
+
+
+def receipt_html(plain):
+    body,marker,link=plain.rpartition(f"\n\n{RECEIPT_CTA}:\n")
+    if not marker or not re.fullmatch(r"https://t\.me/[A-Za-z0-9_]+\?start=membership_updates",link):
+        raise ValueError("Invalid receipt link")
+    return (html.escape(body)+f"\n\n{RECEIPT_CTA}: "
+            f'<a href="{link}">Start Charon Bot</a>')
+
+
 def detailed_receipt(channel, plan, assigned, start, expiry, name, bot_username):
-    uname = username_of(name)
-    display_name = f"@{uname}" if uname else " ".join(plain_name(name).split())
-    return (f"Subscription Receipt🧾\n\nChannel: {channel}\nName: {display_name}\nPlan: {plan}\n"
-            f"Activated: {fmt(assigned)} ({TZ.key})\nStart: {fmt(start)}\n"
-            f"Expiry: {fmt(expiry)}\n\n"
-            "Please start our official bot for membership updates, renewal notices and occasional channel announcements.\n"
-            f"👉 https://t.me/{bot_username}?start=membership_updates\n\nThank you for subscribing!")
+    # assigned retained in the signature for existing callers, never displayed.
+    return receipt_plaintext(receipt_block(channel,plan,start,expiry,name),bot_username)
 
 
 _channel_title = None
@@ -669,43 +690,40 @@ async def channel_title(bot):
 
 
 def compact_receipt(text):
-    # The full receipt stays unchanged. Compress only its known format, never
-    # truncate a subscriber name, channel, plan, date or the official link.
-    lines=text.splitlines()
-    if not lines or lines[0]!="Subscription Receipt🧾":
+    # Compress only exact known single receipt fields; never truncate data/link.
+    body,marker,link=text.rpartition(f"\n\n{RECEIPT_CTA}:\n")
+    lines=body.splitlines()
+    if not marker or not lines or lines[0]!="Subscription Receipt 🧾":
+        return None
+    if not re.fullmatch(r"https://t\.me/[A-Za-z0-9_]+\?start=membership_updates",link):
         return None
     fields=[]
-    for key in ("Channel","Name","Plan","Activated","Start","Expiry"):
+    for key in ("Channel","Name","Plan","Start","Expiry"):
         matches=[line for line in lines if line.startswith(key+": ")]
         if len(matches)!=1:
             return None
         fields.append(matches[0])
-    links=[line[2:] for line in lines if line.startswith("👉 https://t.me/")]
-    if len(links)!=1:
+    if len(lines)!=6:
         return None
-    # Exact local dates and minute-resolution times, using ISO numeric format.
     def short_date(line):
-        label, value = line.split(": ",1)
-        if value == "Lifetime":
+        label,value=line.split(": ",1)
+        if value in ("Lifetime","Not recorded"):
             return line
-        tz_suffix = ""
-        if label == "Activated" and value.endswith(f" ({TZ.key})"):
-            value = value[:-len(f" ({TZ.key})")]
-            tz_suffix = " IST" if TZ.key == "Asia/Kolkata" else f" ({TZ.key})"
+        tz="IST" if TZ.key=="Asia/Kolkata" else TZ.key
+        if not value.endswith(" "+tz):
+            return None
         try:
-            date = datetime.strptime(value,"%d %b %Y, %I:%M %p")
+            date=datetime.strptime(value[:-len(tz)-1],"%d %b %Y, %I:%M %p")
         except ValueError:
             return None
-        return f"{label}: {date:%Y-%m-%d %H:%M}{tz_suffix}"
+        return f"{label}: {date:%Y-%m-%d %H:%M} {tz}"
     dates=[short_date(line) for line in fields[3:]]
     if any(line is None for line in dates):
         return None
-    base="Subscription Receipt\n"+"\n".join(fields[:3]+dates)
-    instruction="Start bot for renewals & occasional announcements:"
-    compact=f"{base}\n{instruction}\n{links[0]}"
-    # Shorten only connective/header words further when necessary.
+    content="\n".join(fields[:3]+dates)
+    compact=f"Subscription Receipt 🧾\n{content}\nStart bot: renewals, reminders & channel updates\n{link}"
     if len(compact)>256:
-        compact=f"Receipt\n"+"\n".join(fields[:3]+dates)+f"\nStart bot: renewals & occasional announcements\n{links[0]}"
+        compact=f"Receipt\n{content}\nStart bot: reminders & channel updates\n{link}"
     return compact if 1<=len(compact)<=256 else None
 
 
@@ -1220,26 +1238,32 @@ async def on_button_scoped(update, ctx, data):
     if action == "t":
         result, receipt, name = await prepare_receipt(ctx.bot, uid, ":".join(parts[2:]))
         if result == "ready":
-            # Full receipt stays selectable/copyable even when longer than the
-            # Telegram CopyTextButton's 256-character limit.
             markup=receipt_buttons(uid,name,receipt)
             copy_rows=list(markup.inline_keyboard[:-1])
-            if copy_rows and len(receipt)>256:
-                help_text="Receipt ready. Copy compact receipt, or long-press the full receipt below to copy it exactly. Send it from your own Telegram account."
+            display=receipt_html(receipt)
+            options={"parse_mode":"HTML","disable_web_page_preview":True}
+            if copy_rows:
+                help_text="Receipt ready. Use the copy button or open the user's chat to send it from your own Telegram account."
             else:
-                help_text="Receipt ready. Copy the receipt below and send it from your own Telegram account."
+                help_text="Receipt ready. The full text for manual copying is provided below."
             await q.message.reply_text(help_text)
             try:
-                await q.message.reply_text(receipt,reply_markup=markup)
+                await q.message.reply_text(display,reply_markup=markup,**options)
             except BadRequest:
                 # A privacy-rejected profile link must not discard a valid copy button.
                 if copy_rows:
                     try:
-                        await q.message.reply_text(receipt,reply_markup=InlineKeyboardMarkup(copy_rows))
+                        await q.message.reply_text(display,reply_markup=InlineKeyboardMarkup(copy_rows),**options)
                         return
                     except BadRequest:
                         pass
-                await q.message.reply_text(receipt)
+                await q.message.reply_text(display,**options)
+                copy_rows=[]
+            if not copy_rows:
+                # A long press on rendered HTML may drop the hidden link;
+                # offer the exact plaintext only when the copy button cannot fit/work.
+                await q.message.reply_text("Copy the following plaintext receipt manually (includes the bot link):")
+                await q.message.reply_text(receipt,disable_web_page_preview=True)
         else:
             await q.message.reply_text("This receipt is no longer available. Open the current subscription first.")
         return
@@ -1941,26 +1965,13 @@ async def member_receipts(bot,uid):
                 continue
             title=await channel_title(bot)
             name,plan,expiry,assigned,receipt_plan,receipt_start,receipt_expiry=row
-            name=name or str(uid)
-            uname=username_of(name)
-            member=f"@{uname}" if uname else " ".join(plain_name(name).split())
             label=receipt_plan or plan or ("Lifetime" if expiry is None else "Not recorded")
-            fields=["Subscription Receipt 🧾",f"Channel: {title}",f"Name: {member}",f"Plan: {label}"]
-            if receipt_start is not None:
-                fields.append(f"Start: {member_receipt_date(receipt_start)}")
-            else:
-                fields.append("Start: Not recorded")
-            fields.append(f"Expiry: {member_receipt_date(expiry)}")
-            lines.append("\n".join(html.escape(field) for field in fields))
+            lines.append(receipt_block(title,label,receipt_start,expiry,name or str(uid)))
         finally:
             _channel_scope.reset(scope)
     if not lines:
         return "No current subscription receipt available."
-    username=bot.username
-    if not isinstance(username,str) or not re.fullmatch(r"[A-Za-z0-9_]+",username):
-        raise RuntimeError("Bot username unavailable")
-    return ("\n\n".join(lines)+"\n\nStart our official membership bot for subscription details, renewals, reminders and channel updates: "
-            f'<a href="https://t.me/{username}?start=membership_updates">Start Charon Bot</a>')
+    return receipt_html(receipt_plaintext("\n\n".join(lines),bot.username))
 
 
 async def member_button(update,ctx):
